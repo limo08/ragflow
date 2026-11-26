@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+
+	"github.com/lib/pq"
 )
 
 // queryRows runs a query and shapes each row into a map keyed by column name.
@@ -79,11 +81,11 @@ func scanRows(rows *sql.Rows) ([]map[string]interface{}, error) {
 }
 
 // decodeLogicalRow converts a physical row into domain values: memory columns
-// are renamed to their logical fields, keyword columns are split on ###,
+// are renamed to their logical fields, keyword columns are decoded into lists,
 // position_int is regrouped into 5-tuples, integer arrays and JSON text are
 // parsed, and floatvector text becomes a float slice (lib/pq returns unknown
 // OIDs as text, so decoding rides on the q_(\d+)_vec column-name pattern).
-func decodeLogicalRow(row map[string]interface{}, kind string) map[string]interface{} {
+func (e *Engine) decodeLogicalRow(row map[string]interface{}, kind string) map[string]interface{} {
 	result := make(map[string]interface{}, len(row))
 	for rawColumn, value := range row {
 		column := rawColumn
@@ -115,6 +117,13 @@ func decodeLogicalRow(row map[string]interface{}, kind string) map[string]interf
 				value = status != 0
 			case string:
 				value = status != "" && status != "0"
+			}
+		}
+		if text, ok := value.(string); ok && e.isOpenGauss() && kind == "chunk" && fieldKeyword(rawColumn) && strings.HasPrefix(text, openGaussArrayPrefix+"{") {
+			var keywords pq.StringArray
+			if err := keywords.Scan(strings.TrimPrefix(text, openGaussArrayPrefix)); err == nil {
+				result[column] = []string(keywords)
+				continue
 			}
 		}
 		value = decodeColumnValue(kind, rawColumn, value)

@@ -562,11 +562,12 @@ func (s *RetrievalService) scoreSearchResult(ctx context.Context, req *Retrieval
 	vtWeight := *req.VectorSimilarityWeight
 	tkWeight := 1.0 - vtWeight
 	qb := GetQueryBuilder()
-	useInfinity := s.docEngine.GetType() == string(engine.EngineInfinity)
-	useOceanBase := engine.IsOceanBaseFamily(s.docEngine.GetType())
+	engineType := s.docEngine.GetType()
+	useInfinity := engineType == string(engine.EngineInfinity)
+	useOceanBase := engine.IsOceanBaseFamily(engineType)
 	// Vastbase fusion returns a single fused score per chunk, so the
 	// tsim/vsim decomposition below needs the local rerank — same as OB.
-	useGauss := engine.IsGaussEngine(s.docEngine.GetType())
+	localGaussRerank := engineType == string(engine.EngineVastbase) || (engineType == string(engine.EngineOpenGauss) && !req.VectorOnly)
 
 	if req.RerankModel != nil && searchResult.Total > 0 {
 		sim, tsim, vsim, rerankErr := RerankByModel(
@@ -608,7 +609,7 @@ func (s *RetrievalService) scoreSearchResult(ctx context.Context, req *Retrieval
 		return sim, sim, sim, nil
 	}
 
-	if useOceanBase || useGauss {
+	if useOceanBase || localGaussRerank {
 		sim, tsim, vsim := RerankStandard(
 			searchResult.Chunks,
 			nil,
@@ -639,7 +640,7 @@ func (s *RetrievalService) scoreSearchResult(ctx context.Context, req *Retrieval
 		// filters away wholesale (observed as a 0-hit pure-vector search over a
 		// corpus that certainly holds neighbours).
 		scores := make(map[string]float64, len(searchResult.Chunks))
-		for _, chunk := range searchResult.Chunks {
+		for i, chunk := range searchResult.Chunks {
 			id, _ := chunk["id"].(string)
 			if id == "" {
 				if alt, ok := chunk["_id"].(string); ok {
@@ -651,13 +652,16 @@ func (s *RetrievalService) scoreSearchResult(ctx context.Context, req *Retrieval
 			}
 			for _, key := range []string{"_score", "SCORE", "SIMILARITY"} {
 				if score, ok := chunk[key].(float64); ok {
+					if searchResult.fieldKeys != nil {
+						id = searchResult.fieldKeys[i]
+					}
 					scores[id] = score
 					break
 				}
 			}
 		}
 		sim := make([]float64, len(searchResult.IDs))
-		for i, id := range searchResult.IDs {
+		for i, id := range searchResult.keys() {
 			sim[i] = scores[id]
 		}
 		// A dense-only request has no scored bool query, so the engine never
@@ -665,7 +669,7 @@ func (s *RetrievalService) scoreSearchResult(ctx context.Context, req *Retrieval
 		// here to reach the similarity at all.
 		// The boost mutates sim, so vector_similarity is sampled first.
 		rawSim := slices.Clone(sim)
-		sim = applyRankFeatureScoresForIDs(searchResult.IDs, searchResult.Field, sim, *req.RankFeature)
+		sim = applyRankFeatureScoresForIDs(searchResult.keys(), searchResult.Field, sim, *req.RankFeature)
 		return sim, make([]float64, len(sim)), rawSim, nil
 	}
 

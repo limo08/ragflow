@@ -85,7 +85,7 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 			}
 			document, err = normalizeSkill(chunk, documentID)
 		default:
-			document, err = normalizeChunk(chunk)
+			document, err = e.normalizeChunk(chunk)
 			// normalizeChunk returns a nil map on encode errors; checking
 			// err first keeps the kb_id backfill from panicking on it.
 			if err == nil && stringValue(document["kb_id"]) == "" {
@@ -96,9 +96,6 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 			return nil, err
 		}
 		if e.isOpenGauss() && kind == "chunk" {
-			if err := validateKeywordLists(chunk); err != nil {
-				return nil, err
-			}
 			kb := stringValue(document["kb_id"])
 			if kb == "" || (datasetID != "" && kb != datasetID) || stringValue(document["id"]) == "" {
 				return nil, fmt.Errorf("opengauss chunk requires id and matching kb_id")
@@ -287,7 +284,7 @@ func (e *Engine) GetChunk(ctx context.Context, baseName, chunkID string, dataset
 		}
 		return nil, nil
 	}
-	return decodeLogicalRow(rows[0], kind), nil
+	return e.decodeLogicalRow(rows[0], kind), nil
 }
 
 // UpdateChunks updates rows while retaining the dataset-level scope the shared
@@ -326,9 +323,6 @@ func (e *Engine) UpdateChunks(ctx context.Context, condition, newValue map[strin
 	setArgs := make([]interface{}, 0, len(newValue))
 	removeFields := map[string]interface{}{}
 	if e.isOpenGauss() && kind == "chunk" {
-		if err := validateKeywordLists(newValue); err != nil {
-			return err
-		}
 		setParts, setArgs, err = openGaussKeywordUpdates(newValue, columns)
 		if err != nil {
 			return err
@@ -374,7 +368,7 @@ func (e *Engine) UpdateChunks(ctx context.Context, condition, newValue map[strin
 			if err := validateIdentifier(key); err != nil {
 				return err
 			}
-			encoded, err := encodeUpdateValue(kind, key, value)
+			encoded, err := e.encodeUpdateValue(kind, key, value)
 			if err != nil {
 				return err
 			}

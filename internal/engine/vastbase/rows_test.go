@@ -60,7 +60,7 @@ func TestDecodeColumnValueBranches(t *testing.T) {
 // TestDecodeLogicalRowMemoryRenames checks memory column-to-field renaming
 // on decoded rows.
 func TestDecodeLogicalRowMemoryRenames(t *testing.T) {
-	decoded := decodeLogicalRow(map[string]interface{}{
+	decoded := vastbaseFilter.decodeLogicalRow(map[string]interface{}{
 		"id": "m1_1", "message_type_kwd": "raw", "status_int": int64(1),
 		"content_ltks": "hi", "q_2_vec": "[0.5,0.25]", "forget_at": "",
 	}, "memory")
@@ -68,7 +68,7 @@ func TestDecodeLogicalRowMemoryRenames(t *testing.T) {
 		t.Fatalf("memory column renaming = %#v", decoded)
 	}
 	// Memory keyword-named columns are scalars: no ### split on read.
-	scalar := decodeLogicalRow(map[string]interface{}{"source_id": "sess-1"}, "memory")
+	scalar := vastbaseFilter.decodeLogicalRow(map[string]interface{}{"source_id": "sess-1"}, "memory")
 	if scalar["source_id"] != "sess-1" {
 		t.Fatalf("memory source_id must stay scalar: %#v", scalar["source_id"])
 	}
@@ -78,7 +78,7 @@ func TestDecodeLogicalRowMemoryRenames(t *testing.T) {
 	if !reflect.DeepEqual(decoded["content_embed"], []float64{0.5, 0.25}) {
 		t.Fatalf("vector column must decode to content_embed: %#v", decoded["content_embed"])
 	}
-	chunk := decodeLogicalRow(map[string]interface{}{"important_kwd": "a###b"}, "chunk")
+	chunk := vastbaseFilter.decodeLogicalRow(map[string]interface{}{"important_kwd": "a###b"}, "chunk")
 	if !reflect.DeepEqual(chunk["important_kwd"], []string{"a", "b"}) {
 		t.Fatalf("chunk keyword decode = %#v", chunk)
 	}
@@ -95,7 +95,7 @@ func TestDecodeLogicalRowMemorySkipsZeroVectorPlaceholders(t *testing.T) {
 		"q_4_vec": "[0,0,0,0]",
 	}
 	for i := 0; i < 50; i++ { // exercise both map iteration orders
-		decoded := decodeLogicalRow(row, "memory")
+		decoded := vastbaseFilter.decodeLogicalRow(row, "memory")
 		if !reflect.DeepEqual(decoded["content_embed"], []float64{0.5, 0.25}) {
 			t.Fatalf("content_embed = %#v", decoded["content_embed"])
 		}
@@ -103,7 +103,7 @@ func TestDecodeLogicalRowMemorySkipsZeroVectorPlaceholders(t *testing.T) {
 
 	// All-zero row: a placeholder is retained when no real vector exists
 	// (its dimension depends on iteration order; only zero-ness is stable).
-	decoded := decodeLogicalRow(map[string]interface{}{
+	decoded := vastbaseFilter.decodeLogicalRow(map[string]interface{}{
 		"q_2_vec": "[0,0]", "q_4_vec": "[0,0,0,0]",
 	}, "memory")
 	placeholder, _ := decoded["content_embed"].([]float64)
@@ -179,7 +179,7 @@ func TestDecodeLogicalRowToleratesNilColumns(t *testing.T) {
 	// NULL columns are dropped by the queryRows scan layer before decoding
 	// (the ES _source contract: never-written fields come back absent); any
 	// nil that still reaches decodeLogicalRow must pass through untouched.
-	decoded := decodeLogicalRow(map[string]interface{}{
+	decoded := vastbaseFilter.decodeLogicalRow(map[string]interface{}{
 		"id": "c1", "title_tks": nil, "content_ltks": "kept",
 	}, "chunk")
 	if decoded["title_tks"] != nil {

@@ -77,8 +77,8 @@ func (s suite) chunks(t *testing.T) {
 		s.rejected(t, "GET", pathA+"/"+idA, s.guest, nil, 403)
 		s.rejected(t, "POST", "/retrieval", s.guest, object{"dataset_ids": []string{a}, "question": "orbital"}, 403)
 	})
+	s.call(t, "PATCH", "/datasets/"+a+"/documents/metadatas", object{"selector": object{"document_ids": []string{docA}}, "updates": []object{{"key": "region", "value": "east"}}})
 	t.Run("metadata", func(t *testing.T) {
-		s.call(t, "PATCH", "/datasets/"+a+"/documents/metadatas", object{"selector": object{"document_ids": []string{docA}}, "updates": []object{{"key": "region", "value": "east"}}})
 		data := s.call(t, "GET", "/datasets/"+a+"/metadata/summary?doc_ids="+docA, nil)
 		if !bytes.Contains(data, []byte(`"region"`)) || !bytes.Contains(data, []byte(`"east"`)) {
 			t.Fatalf("metadata summary: %s", data)
@@ -241,8 +241,12 @@ func (s suite) memory(t *testing.T) {
 	}
 	for _, enabled := range []bool{false, true} {
 		s.call(t, "PUT", msgPath, object{"status": enabled})
-		if (len(search(t, "0.5", "flight")) == 1) != enabled {
-			t.Errorf("status %t not reflected in search", enabled)
+		want := 0
+		if enabled {
+			want = 1
+		}
+		if got := len(search(t, "0.5", "flight")); got != want {
+			t.Errorf("enabled=%t: got %d messages, want %d", enabled, got, want)
 		}
 	}
 	s.call(t, "DELETE", msgPath, nil)

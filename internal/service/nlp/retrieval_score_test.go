@@ -19,6 +19,7 @@ package nlp
 import (
 	"context"
 	"math"
+	"slices"
 	"testing"
 
 	"ragflow/internal/common"
@@ -152,5 +153,21 @@ func TestScoreSearchResultLocalRerank(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOpenGaussVectorOnlyScoresAcrossDatasets(t *testing.T) {
+	service := NewRetrievalService(&localRerankDocEngine{engineType: string(engine.EngineOpenGauss)}, nil)
+	chunks := []map[string]any{
+		{"id": "same", "kb_id": "a", "_score": 0.9, "content_ltks": "unrelated"},
+		{"id": "same", "kb_id": "b", "_score": 0.2, "content_ltks": "orbital"},
+	}
+	ids := []string{"same", "same"}
+	_, keys := scopedHits(chunks, ids)
+	result := &RetrievalSearchResult{Chunks: chunks, IDs: ids, fieldKeys: keys, Total: 2}
+	req := &RetrievalRequest{VectorOnly: true, Question: "orbital", VectorSimilarityWeight: new(0.3), RankFeature: new(map[string]float64)}
+	sim, term, dense, err := service.scoreSearchResult(t.Context(), req, result)
+	if err != nil || !slices.Equal(sim, []float64{0.9, 0.2}) || !slices.Equal(term, []float64{0, 0}) || !slices.Equal(dense, sim) {
+		t.Fatalf("sim=%v term=%v dense=%v err=%v", sim, term, dense, err)
 	}
 }

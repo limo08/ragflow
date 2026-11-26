@@ -84,10 +84,10 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 	types.LogSearchRequest(e.GetType(), req)
 	plan := parseSearchPlan(req.MatchExprs)
 	if plan.fusion != nil {
-		weight := fusionVectorWeight(plan.fusion)
-		if weight <= 0 {
+		textWeight, vectorWeight := e.fusionWeights(plan.fusion)
+		if vectorWeight <= 0 {
 			plan.dense, plan.fusion = nil, nil
-		} else if weight >= 1 {
+		} else if textWeight <= 0 {
 			plan.text, plan.fusion = nil, nil
 		}
 	}
@@ -321,7 +321,7 @@ func (e *Engine) searchFullText(ctx context.Context, tableName, kind string, out
 	if err != nil {
 		return nil, 0, fmt.Errorf("vastbase: fulltext search %s: %w", tableName, err)
 	}
-	chunks := decodeRows(rows, kind)
+	chunks := e.decodeRows(rows, kind)
 	return chunks, int64(len(chunks)), nil
 }
 
@@ -510,7 +510,11 @@ func (e *Engine) searchVector(ctx context.Context, tableName, kind string, outpu
 		return nil, 0, err
 	}
 	args := &sqlArgs{}
-	cte, err := e.vectorCTE(tableName, output, filterSQL, filterArgs, dense, common.PositiveOr(dense.TopN, limit), denseSimilarity(dense), vector, args)
+	window := limit
+	if e.isOpenGauss() {
+		window += offset
+	}
+	cte, err := e.vectorCTE(tableName, output, filterSQL, filterArgs, dense, common.PositiveOr(dense.TopN, window), denseSimilarity(dense), vector, args)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -523,7 +527,7 @@ func (e *Engine) searchVector(ctx context.Context, tableName, kind string, outpu
 	if err != nil {
 		return nil, 0, fmt.Errorf("vastbase: vector search %s: %w", tableName, err)
 	}
-	chunks := decodeRows(rows, kind)
+	chunks := e.decodeRows(rows, kind)
 	return chunks, int64(len(chunks)), nil
 }
 
@@ -571,7 +575,7 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 	}
 	threshold := denseSimilarity(plan.dense)
 	candidateThreshold := threshold
-	if e.isOpenGauss() {
+	if e.isOpenGauss() && kind != "chunk" {
 		candidateThreshold = -1
 	}
 	var vectorSQL string
@@ -589,8 +593,7 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 	// [0,1] cosine similarity lets any fulltext hit outrank every vector-only
 	// row. The divisor falls back to 1 when fulltext is empty or all-zero so
 	// vector-only rows keep a numeric score.
-	vectorWeight := fusionVectorWeight(plan.fusion)
-	textWeight := 1 - vectorWeight
+	textWeight, vectorWeight := e.fusionWeights(plan.fusion)
 	fused := fmt.Sprintf("(COALESCE(a._score, 0) / COALESCE(NULLIF((SELECT MAX(_score) FROM filter_fulltext), 0), 1) * %s + COALESCE(b._score, 0) * %s)",
 		formatFloat(textWeight), formatFloat(vectorWeight))
 	projection := make([]string, 0, len(output)+1)
@@ -605,7 +608,10 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 	}
 	scan := fmt.Sprintf("WITH filter_fulltext AS (%s), filter_vector AS (%s) SELECT %s FROM filter_fulltext a FULL OUTER JOIN filter_vector b ON %s", fulltextSQL, vectorSQL, strings.Join(projection, ", "), join)
 	if e.isOpenGauss() {
-		scan = fmt.Sprintf("SELECT * FROM (%s) AS fused WHERE %s >= $%d", scan, dataVecRank(kind), args.add(threshold))
+		// Chunk retrieval applies the user threshold after term/vector reranking.
+		if kind != "chunk" {
+			scan = fmt.Sprintf("SELECT * FROM (%s) AS fused WHERE %s >= $%d", scan, dataVecRank(kind), args.add(threshold))
+		}
 		return e.dataVecPage(ctx, kind, scan, args.values, offset, limit, plan.topN(), true)
 	}
 	limit = common.MinPositive(limit, plan.topN())
@@ -614,7 +620,7 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 	if err != nil {
 		return nil, 0, fmt.Errorf("vastbase: fusion search %s: %w", tableName, err)
 	}
-	chunks := decodeRows(rows, kind)
+	chunks := e.decodeRows(rows, kind)
 	return chunks, int64(len(chunks)), nil
 }
 
@@ -638,7 +644,7 @@ func (e *Engine) searchMemoryFullText(ctx context.Context, tableName, kind strin
 	if err != nil {
 		return nil, 0, fmt.Errorf("vastbase: memory fulltext search %s: %w", tableName, err)
 	}
-	chunks := decodeRows(rows, kind)
+	chunks := e.decodeRows(rows, kind)
 	return chunks, int64(len(chunks)), nil
 }
 
@@ -658,8 +664,7 @@ func (e *Engine) searchMemoryFusion(ctx context.Context, tableName, kind string,
 	if err != nil {
 		return nil, 0, err
 	}
-	vectorWeight := fusionVectorWeight(plan.fusion)
-	textWeight := 1 - vectorWeight
+	textWeight, vectorWeight := e.fusionWeights(plan.fusion)
 	threshold := denseSimilarity(plan.dense)
 	column := quoteIdent(plan.dense.VectorColumnName)
 	numCandidates := common.PositiveOr(plan.dense.TopN, limit) + common.PositiveOr(plan.text.TopN, limit)
@@ -679,7 +684,7 @@ func (e *Engine) searchMemoryFusion(ctx context.Context, tableName, kind string,
 	if err != nil {
 		return nil, 0, fmt.Errorf("vastbase: memory fusion search %s: %w", tableName, err)
 	}
-	chunks := decodeRows(rows, kind)
+	chunks := e.decodeRows(rows, kind)
 	return chunks, int64(len(chunks)), nil
 }
 
@@ -710,7 +715,7 @@ func (e *Engine) searchFilterOnly(ctx context.Context, tableName, kind string, o
 	if err != nil {
 		return nil, 0, fmt.Errorf("vastbase: filter search %s: %w", tableName, err)
 	}
-	return decodeRows(rows, kind), count, nil
+	return e.decodeRows(rows, kind), count, nil
 }
 
 // buildSearchOutput helper: memory content_embed maps to whatever vector
@@ -904,21 +909,24 @@ func denseSimilarity(dense *types.MatchDenseExpr) float64 {
 	return 0
 }
 
-// fusionVectorWeight reads the vector side of a "text,vector" fusion weight
-// pair, defaulting to an even split on any malformed input.
-func fusionVectorWeight(fusion *types.FusionExpr) float64 {
-	if fusion == nil || fusion.FusionParams == nil {
-		return 0.5
+// OpenGauss recall weights are independent: "0.001,1" keeps both legs.
+func (e *Engine) fusionWeights(fusion *types.FusionExpr) (float64, float64) {
+	if fusion == nil {
+		return 0.5, 0.5
 	}
-	weights := strings.Split(stringValue(fusion.FusionParams["weights"]), ",")
-	if len(weights) != 2 {
-		return 0.5
-	}
-	weight, err := strconv.ParseFloat(strings.TrimSpace(weights[1]), 64)
+	textPart, vectorPart, _ := strings.Cut(stringValue(fusion.FusionParams["weights"]), ",")
+	vector, err := strconv.ParseFloat(strings.TrimSpace(vectorPart), 64)
 	if err != nil {
-		return 0.5
+		return 0.5, 0.5
 	}
-	return weight
+	if !e.isOpenGauss() {
+		return 1 - vector, vector
+	}
+	text, err := strconv.ParseFloat(strings.TrimSpace(textPart), 64)
+	if err != nil {
+		return 0.5, 0.5
+	}
+	return text, vector
 }
 
 // sortScoredChunks orders scored chunks by their ranking key, descending.
@@ -937,10 +945,10 @@ func scoredChunkSortKey(chunk map[string]interface{}) float64 {
 }
 
 // decodeRows decodes each physical row into logical field names.
-func decodeRows(rows []map[string]interface{}, kind string) []map[string]interface{} {
+func (e *Engine) decodeRows(rows []map[string]interface{}, kind string) []map[string]interface{} {
 	result := make([]map[string]interface{}, len(rows))
 	for i, row := range rows {
-		result[i] = decodeLogicalRow(row, kind)
+		result[i] = e.decodeLogicalRow(row, kind)
 	}
 	return result
 }

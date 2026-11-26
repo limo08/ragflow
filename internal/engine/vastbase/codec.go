@@ -73,9 +73,7 @@ var knownSkillColumns = func() map[string]bool {
 	return known
 }()
 
-// fieldKeyword reports whether a field stores its list values ###-joined in a
-// single text column: source_id and *_kwd fields, except docnm_kwd and
-// knowledge_graph_kwd which store plain text.
+// fieldKeyword identifies fields that store a keyword list on chunk rows.
 func fieldKeyword(field string) bool {
 	if field == "source_id" || field == "source_doc_ids" || field == "source_chunk_ids" {
 		return true
@@ -88,18 +86,10 @@ func fieldKeyword(field string) bool {
 // text columns — the ES dynamic-mapping equivalent. Unlike the OceanBase
 // codec there is no extra folding and no whole-column padding; the table
 // DEFAULTs fill the gaps so unwritten fields keep their ES-parity ”.
-func normalizeChunk(document map[string]interface{}) (map[string]interface{}, error) {
+func (e *Engine) normalizeChunk(document map[string]interface{}) (map[string]interface{}, error) {
 	result := make(map[string]interface{}, len(document))
 	for key, value := range document {
-		if vectorColumnPattern.MatchString(key) {
-			encoded, err := encodeVector(value)
-			if err != nil {
-				return nil, fmt.Errorf("encode %s: %w", key, err)
-			}
-			result[key] = encoded
-			continue
-		}
-		encoded, err := encodeColumnValue(key, value)
+		encoded, err := e.encodeUpdateValue("chunk", key, value)
 		if err != nil {
 			return nil, fmt.Errorf("encode %s: %w", key, err)
 		}
@@ -276,7 +266,7 @@ func normalizeSkill(document map[string]interface{}, documentID string) (map[str
 // encodeUpdateValue converts one field for an UPDATE, applying the same
 // physical representations as encodeColumnValue (vectors, memory status
 // bools, JSON maps).
-func encodeUpdateValue(kind, columnName string, value interface{}) (interface{}, error) {
+func (e *Engine) encodeUpdateValue(kind, columnName string, value interface{}) (interface{}, error) {
 	if vectorColumnPattern.MatchString(columnName) {
 		return encodeVector(value)
 	}
@@ -290,6 +280,9 @@ func encodeUpdateValue(kind, columnName string, value interface{}) (interface{},
 			}
 		}
 		return value, nil
+	}
+	if e.isOpenGauss() && kind == "chunk" && fieldKeyword(columnName) && value != nil {
+		return encodeOpenGaussKeywords(value)
 	}
 	return encodeColumnValue(columnName, value)
 }

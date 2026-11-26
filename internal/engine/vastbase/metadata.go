@@ -302,7 +302,7 @@ func (e *Engine) SearchMetadata(ctx context.Context, req *types.SearchMetadataRe
 	if err != nil {
 		return nil, fmt.Errorf("vastbase: search metadata %s: %w", tableName, err)
 	}
-	return &types.SearchMetadataResult{MetadataRecords: decodeRows(rows, "metadata"), Total: total}, nil
+	return &types.SearchMetadataResult{MetadataRecords: e.decodeRows(rows, "metadata"), Total: total}, nil
 }
 
 // buildMetadataOutput projects the requested fields onto the live columns; a

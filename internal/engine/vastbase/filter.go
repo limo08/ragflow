@@ -75,8 +75,7 @@ func (b *filterBuilder) join() string {
 //
 //   - Vastbase skips falsy values. DataVec binds zero and false and treats empty terms as no matches,
 //   - keyword columns (source_id, *_kwd except docnm_kwd/knowledge_graph_kwd)
-//     store ###-joined lists, so their term/terms conditions become LIKE
-//     containment tests on the separator-padded column. Dropping them instead
+//     match complete list elements. Dropping those conditions
 //     would collapse a write filter to its dataset scope and let an update or
 //     delete hit every row of the dataset,
 //   - a column missing from the live schema matches no row (1=0), like an
@@ -114,16 +113,17 @@ func (e *Engine) buildFilter(condition map[string]interface{}, kind string, colu
 				filter.raw("1=0")
 				continue
 			}
-			rv := reflect.ValueOf(value)
-			if (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && rv.Len() == 0 {
-				filter.raw("1=0")
-				continue
-			}
 			if key == "or" || key == "and" {
 				children := types.FilterClauses(value)
 				items, ok := interfaceSlice(value)
 				if !ok || len(children) != len(items) {
 					return "", nil, fmt.Errorf("opengauss: %s requires a list of filter objects", key)
+				}
+				if len(children) == 0 {
+					if key == "or" {
+						filter.raw("1=0")
+					}
+					continue
 				}
 				parts := make([]string, 0, len(children))
 				for _, child := range children {
@@ -135,6 +135,11 @@ func (e *Engine) buildFilter(condition map[string]interface{}, kind string, colu
 					filter.args = append(filter.args, args...)
 				}
 				filter.raw("(" + strings.Join(parts, " "+strings.ToUpper(key)+" ") + ")")
+				continue
+			}
+			rv := reflect.ValueOf(value)
+			if (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && rv.Len() == 0 {
+				filter.raw("1=0")
 				continue
 			}
 			if kind == "memory" && key == "status_int" {
@@ -149,7 +154,7 @@ func (e *Engine) buildFilter(condition map[string]interface{}, kind string, colu
 			continue
 		}
 		if fieldKeyword(key) && kind != "memory" {
-			filter.appendKeywordTerms(key, value, columns)
+			filter.appendKeywordTerms(key, value, columns, e.isOpenGauss() && kind == "chunk")
 			continue
 		}
 		switch key {
@@ -234,13 +239,9 @@ func (b *filterBuilder) appendExists(column string, columns map[string]columnMet
 // literally; backslash is the default LIKE escape character.
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
-// appendKeywordTerms translates a term/terms condition on a ###-joined keyword
-// column into LIKE containment tests: padding the column with separators makes
-// first and last list elements match and prevents substring false positives
-// ("nav_doc" must not match a stored "nav_doc_2" element). A terms list ORs
-// one test per value, matching the ES any-of semantics. The pattern is bound
-// as a parameter, so only the value's own LIKE metacharacters need escaping.
-func (b *filterBuilder) appendKeywordTerms(column string, value interface{}, columns map[string]columnMeta) {
+// appendKeywordTerms matches any requested element. DataVec uses array
+// membership, and Vastbase matches separator-padded text with an escaped LIKE.
+func (b *filterBuilder) appendKeywordTerms(column string, value interface{}, columns map[string]columnMeta, openGauss bool) {
 	if columns != nil {
 		if _, known := columns[column]; !known {
 			// ES dynamic-mapping parity: a field this table never stored exists
@@ -258,6 +259,10 @@ func (b *filterBuilder) appendKeywordTerms(column string, value interface{}, col
 	for _, item := range values {
 		text := stringValue(item)
 		if text == "" {
+			continue
+		}
+		if openGauss {
+			parts = append(parts, b.placeholder(text)+" = ANY("+openGaussKeywordArray(column)+")")
 			continue
 		}
 		pattern := "%" + keywordSeparator + likeEscaper.Replace(text) + keywordSeparator + "%"

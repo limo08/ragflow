@@ -228,11 +228,94 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		req.MatchExprs, req.Offset = nil, 0
 		req.Filter = map[string]interface{}{"source_chunk_ids": "src"}
 		search(0)
-		if _, err := engine.InsertChunks(ctx, []map[string]interface{}{{"id": "bad", "important_kwd": []string{"A###B"}}}, table, "kb", ""); err == nil {
-			t.Fatal("accepted ambiguous keyword on insert")
+		req.Limit = 10
+		req.OrderBy = (&types.OrderByExpr{}).Asc("id")
+		req.Filter = map[string]any{"and": []any{}}
+		search(2, "body", "title")
+		req.Filter = map[string]any{"doc_id": []string{}}
+		search(0)
+		req.Filter = nil
+
+		// Production recall uses a small positive lexical weight and a full dense weight.
+		// Both strong lexical matches must reach the caller's term/vector reranker.
+		delete(body, "pagerank_fea")
+		body["q_2_vec"] = []float64{0.1, 0.995}
+		insert(body)
+		insert(map[string]any{"id": "neighbor", "q_2_vec": []float64{1, 0}, "content_ltks": "unrelated"})
+		dense.ExtraOptions = map[string]any{"similarity": 0.2}
+		text.TopN, fusion.TopN, req.Limit = 10, 10, 10
+		fusion.FusionParams = map[string]any{"weights": "0.001,1"}
+		req.MatchExprs = []any{text, dense, fusion}
+		res, err := engine.Search(ctx, req)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if err := engine.UpdateChunks(ctx, map[string]interface{}{"id": "body"}, map[string]interface{}{"important_kwd": "A###B"}, table, "kb"); err == nil {
-			t.Fatal("accepted ambiguous keyword on update")
+		ids := engine.GetChunkIDs(res.Chunks)
+		slices.Sort(ids)
+		if !slices.Equal(ids, []string{"body", "neighbor", "title"}) {
+			t.Fatalf("hybrid candidates = %v", ids)
+		}
+
+		req.MatchExprs = []any{dense}
+		dense.ExtraOptions = nil
+		dense.TopN, req.Offset, req.Limit = 0, 1, 1
+		search(2, "body")
+		dense.TopN = 1
+		search(1)
+	})
+	t.Run("keyword boundaries", func(t *testing.T) {
+		ctx := t.Context()
+		table := "og_keywords_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		defer engine.DropChunkStore(ctx, table, "")
+		values := map[string][]string{
+			"left": {"C#", "Go"}, "right": {"C", "#Go"}, "plain": {"C", "Go"},
+			"escaped": {`###`, `x,"\y}`, "百分%_号"},
+		}
+		for id, words := range values {
+			if _, err := engine.InsertChunks(ctx, []map[string]any{{"id": id, "tag_kwd": words}}, table, "kb", ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check := func(id string, want []string) {
+			t.Helper()
+			row, err := engine.GetChunk(ctx, table, id, []string{"kb"})
+			if err != nil || row == nil {
+				t.Fatalf("get %s: %v", id, err)
+			}
+			if got := row.(map[string]any)["tag_kwd"]; !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s got %#v, want %#v", id, got, want)
+			}
+		}
+		for id, words := range values {
+			check(id, words)
+		}
+		for term, id := range map[string]string{"C#": "left", "#Go": "right", "###": "escaped", "百分%_号": "escaped"} {
+			res, err := engine.Search(ctx, &types.SearchRequest{IndexNames: []string{table}, KbIDs: []string{"kb"}, Filter: map[string]any{"tag_kwd": term}})
+			if err != nil || !slices.Equal(engine.GetChunkIDs(res.Chunks), []string{id}) {
+				t.Fatalf("filter %q: %v, %v", term, res, err)
+			}
+		}
+		update := func(id string, v map[string]any) {
+			t.Helper()
+			if err := engine.UpdateChunks(ctx, map[string]any{"id": id}, v, table, "kb"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, id := range []string{"plain", "left"} {
+			update(id, map[string]any{"tag_kwd": []string{"C", "Go"}})
+			edit := map[string]any{"remove": map[string]any{"tag_kwd": "C"}, "add": map[string]any{"tag_kwd": "C#"}}
+			update(id, edit)
+			update(id, edit)
+			check(id, []string{"Go", "C#"})
+			update(id, map[string]any{"remove": map[string]any{"tag_kwd": "C#"}})
+			check(id, []string{"Go"})
+		}
+		update("left", map[string]any{"tag_kwd": "C###Go"})
+		check("left", []string{"C###Go"})
+		update("left", map[string]any{"remove": map[string]any{"tag_kwd": "C###Go"}})
+		res, err := engine.Search(ctx, &types.SearchRequest{IndexNames: []string{table}, KbIDs: []string{"kb"}, Filter: map[string]any{"id": "left", "exists": "tag_kwd"}})
+		if err != nil || len(res.Chunks) != 0 {
+			t.Fatalf("exists after removing the last keyword: %v, %v", res, err)
 		}
 	})
 }

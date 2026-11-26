@@ -29,6 +29,7 @@ import (
 	"ragflow/internal/tokenizer"
 
 	_ "gitcode.com/opengauss/openGauss-connector-go-pq"
+	"github.com/lib/pq"
 )
 
 // NewOpenGaussEngine connects to a DataVec database using native openGauss authentication.
@@ -177,23 +178,42 @@ func (e *Engine) bm25Scan(ctx context.Context, table, kind string, output []stri
 		strings.Join(fieldsSQL, ", "), quoteIdent(table), keys, strings.Join(branches, " UNION ALL "), keys, keys, keys), nil
 }
 
-func validateKeywordLists(values map[string]interface{}) error {
-	for field, value := range values {
-		if !fieldKeyword(field) || value == nil {
-			continue
+// A nonempty delimiter-joined list cannot begin with three hashes followed by
+// a brace: a leading hash element followed by a separator has at least four hashes.
+const openGaussArrayPrefix = "###"
+
+func encodeOpenGaussKeywords(value any) (any, error) {
+	items, list := interfaceSlice(value)
+	if !list {
+		if value == "" {
+			return "", nil
 		}
-		if items, ok := interfaceSlice(value); ok {
-			for _, item := range items {
-				text := stringValue(item)
-				if text == "" || strings.Contains(text, keywordSeparator) {
-					return fmt.Errorf("opengauss: invalid list element for %s", field)
-				}
-			}
-		} else if text, ok := value.(string); ok && strings.Contains(text, keywordSeparator) {
-			return fmt.Errorf("opengauss: invalid list element for %s", field)
-		}
+		items = []any{value}
 	}
-	return nil
+	words := make(pq.StringArray, 0, len(items))
+	needsArray := false
+	for _, item := range items {
+		word := stringValue(item)
+		if word == "" {
+			return nil, fmt.Errorf("opengauss: empty keyword element")
+		}
+		words = append(words, word)
+		needsArray = needsArray || strings.Contains(word, "#")
+	}
+	if needsArray {
+		literal, err := words.Value()
+		if err != nil {
+			return nil, err
+		}
+		return openGaussArrayPrefix + literal.(string), nil
+	}
+	return strings.Join(words, keywordSeparator), nil
+}
+
+// Recover element boundaries for both array literals and ordinary joined lists.
+func openGaussKeywordArray(field string) string {
+	col := quoteIdent(field)
+	return fmt.Sprintf("CASE WHEN left(%[1]s,4) = '###{' THEN substr(%[1]s,4)::text[] ELSE COALESCE(string_to_array(%[1]s,'###'),ARRAY[]::text[]) END", col)
 }
 
 // openGaussKeywordUpdates applies list edits inside the scoped UPDATE so concurrent
@@ -226,12 +246,12 @@ func openGaussKeywordUpdates(values map[string]interface{}, columns map[string]c
 				return nil, nil, fmt.Errorf("opengauss: conflicting updates to %s", field)
 			}
 			item, ok := changes[field].(string)
-			if !ok || item == "" || strings.Contains(item, keywordSeparator) {
+			if !ok || item == "" {
 				return nil, nil, fmt.Errorf("opengauss: invalid list element for %s", field)
 			}
 			array := expressions[field]
 			if array == "" {
-				array = fmt.Sprintf("COALESCE(string_to_array(%s,'###'),ARRAY[]::text[])", quoteIdent(field))
+				array = openGaussKeywordArray(field)
 			}
 			param := fmt.Sprintf("$%d::text", args.add(item))
 			if operation == "remove" {
@@ -244,7 +264,7 @@ func openGaussKeywordUpdates(values map[string]interface{}, columns map[string]c
 	}
 	var assignments []string
 	for _, field := range slices.Sorted(maps.Keys(expressions)) {
-		assignments = append(assignments, fmt.Sprintf("%s = array_to_string(%s,'###')", quoteIdent(field), expressions[field]))
+		assignments = append(assignments, fmt.Sprintf("%s = CASE WHEN array_length(%s,1) > 0 THEN '###' || (%s)::text ELSE '' END", quoteIdent(field), expressions[field], expressions[field]))
 	}
 	return assignments, args.values, nil
 }
@@ -295,5 +315,5 @@ func (e *Engine) dataVecPage(ctx context.Context, kind, scan string, args []inte
 	for _, row := range rows {
 		delete(row, "__total")
 	}
-	return decodeRows(rows, kind), total, nil
+	return e.decodeRows(rows, kind), total, nil
 }
