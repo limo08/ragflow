@@ -275,15 +275,16 @@ func (e *Engine) ensureColumn(ctx context.Context, tableName string, column colu
 }
 
 // ensureDynamicColumns provisions document fields and indexes new vector dimensions.
-func (e *Engine) ensureDynamicColumns(ctx context.Context, tableName string, fieldNames []string) error {
-	static := make(map[string]bool, len(chunkColumns)+len(memoryColumns)+len(skillColumns))
-	for _, column := range chunkColumns {
-		static[column.name] = true
+func (e *Engine) ensureDynamicColumns(ctx context.Context, tableName, kind string, fieldNames []string) error {
+	definitions := chunkColumns
+	switch kind {
+	case "memory":
+		definitions = memoryColumns
+	case "skill":
+		definitions = skillColumns
 	}
-	for _, column := range memoryColumns {
-		static[column.name] = true
-	}
-	for _, column := range skillColumns {
+	static := make(map[string]bool, len(definitions))
+	for _, column := range definitions {
 		static[column.name] = true
 	}
 	for _, field := range fieldNames {
@@ -365,10 +366,14 @@ func regularIndexName(tableName, columnName string) string {
 // withDDLLock serializes a check-then-act DDL step on one object per
 // process: probe under the lock and act only when the probe misses.
 func (e *Engine) withDDLLock(ctx context.Context, lockName string, check func() (bool, error), action func() error) error {
-	value, _ := ddlLocks.LoadOrStore(lockName, &sync.Mutex{})
-	lock := value.(*sync.Mutex)
-	lock.Lock()
-	defer lock.Unlock()
+	value, _ := ddlLocks.LoadOrStore(lockName, make(chan struct{}, 1))
+	lock := value.(chan struct{})
+	select {
+	case lock <- struct{}{}:
+		defer func() { <-lock }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
 	exists, err := check()
 	if err != nil {
@@ -516,12 +521,11 @@ func (e *Engine) ChunkStoreExists(ctx context.Context, baseName, datasetID strin
 	}
 	kind := tableKind(baseName, datasetID)
 	indexColumns := chunkIndexColumns
-	field := "content_ltks"
 	switch kind {
 	case "memory":
-		indexColumns, field = memoryIndexColumns, "tokenized_content_ltks"
+		indexColumns = memoryIndexColumns
 	case "skill":
-		indexColumns, field = nil, "content_tks"
+		indexColumns = nil
 	}
 	for _, column := range indexColumns {
 		exists, err = e.indexExists(ctx, baseName, regularIndexName(baseName, column))
@@ -529,7 +533,7 @@ func (e *Engine) ChunkStoreExists(ctx context.Context, baseName, datasetID strin
 			return exists, err
 		}
 	}
-	return e.indexExists(ctx, baseName, regularIndexName(baseName, field+"_bm25"))
+	return e.bm25IndexesExist(ctx, baseName, bm25Fields(kind))
 }
 
 // DropChunkStore keeps shared chunk and memory tables alive when only one

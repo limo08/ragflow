@@ -83,8 +83,11 @@ func scanRows(rows *sql.Rows) ([]map[string]interface{}, error) {
 }
 
 // decodeLogicalRow maps database columns to chunk, skill or memory fields.
-func (e *Engine) decodeLogicalRow(row map[string]interface{}, kind string) map[string]interface{} {
+func (e *Engine) decodeLogicalRow(row map[string]interface{}, kind, preferredVector string) map[string]interface{} {
 	result := make(map[string]interface{}, len(row))
+	// Without a requested dimension prefer a populated nonzero vector, then column name.
+	var selectedVector string
+	var selectedNonzero bool
 	for rawColumn, value := range row {
 		column := rawColumn
 		if kind == "memory" {
@@ -116,10 +119,14 @@ func (e *Engine) decodeLogicalRow(row map[string]interface{}, kind string) map[s
 			continue
 		}
 		value = decodeColumnValue(kind, rawColumn, value)
-		if column == "content_embed" {
-			if vector, ok := value.([]float64); ok && common.IsZeroVector(vector) && result[column] != nil {
+		if kind == "memory" && column == "content_embed" {
+			vector, _ := value.([]float64)
+			nonzero := !common.IsZeroVector(vector)
+			if selectedVector != "" && rawColumn != preferredVector &&
+				(selectedVector == preferredVector || (selectedNonzero && !nonzero) || (nonzero == selectedNonzero && rawColumn > selectedVector)) {
 				continue
 			}
+			selectedVector, selectedNonzero = rawColumn, nonzero
 		}
 		result[column] = value
 	}

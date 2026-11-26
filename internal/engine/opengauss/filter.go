@@ -280,6 +280,15 @@ func (b *filterBuilder) metadataCast(path, castType, pattern string) string {
 	return "(CASE WHEN " + text + " ~ '" + pattern + "' THEN (" + text + ")::" + castType + " ELSE NULL END)"
 }
 
+// Validate the calendar day against the last day of its month before casting.
+func (b *filterBuilder) metadataTimestamp(path string) string {
+	text := "(" + b.metadataText(path) + ")"
+	const shape = "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])([ T]([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?)?$"
+	return "(CASE WHEN " + text + " ~ '" + shape + "' AND left(" + text + ",4) <> '0000' THEN CASE WHEN substring(" +
+		text + ",9,2)::int <= extract(day from last_day((left(" + text + ",7) || '-01')::date)) THEN " +
+		text + "::timestamp END END)"
+}
+
 // appendMetadataFilteringConditions adds the post-filter conditions from
 // the metadata filtering option, joined as a conjunction.
 func (b *filterBuilder) appendMetadataFilteringConditions(raw interface{}) error {
@@ -330,7 +339,7 @@ func (b *filterBuilder) appendMetadataFilteringConditions(raw interface{}) error
 			if operator == "after" {
 				comparison = ">"
 			}
-			parts = append(parts, b.metadataCast(path, "timestamp", `^[0-9]{4}-[0-9]{2}-[0-9]{2}([ T][0-9]{2}:[0-9]{2}(:[0-9]{2})?)?$`)+
+			parts = append(parts, b.metadataTimestamp(path)+
 				" "+comparison+" "+b.placeholder(value))
 		case "contains", "not contains":
 			encoded, err := json.Marshal(value)
@@ -343,9 +352,9 @@ func (b *filterBuilder) appendMetadataFilteringConditions(raw interface{}) error
 			}
 			parts = append(parts, part)
 		case "start with":
-			parts = append(parts, b.metadataText(path)+" LIKE "+b.placeholder(stringValue(value)+"%"))
+			parts = append(parts, b.metadataText(path)+" LIKE "+b.placeholder(likeEscaper.Replace(stringValue(value))+"%"))
 		case "end with":
-			parts = append(parts, b.metadataText(path)+" LIKE "+b.placeholder("%"+stringValue(value)))
+			parts = append(parts, b.metadataText(path)+" LIKE "+b.placeholder("%"+likeEscaper.Replace(stringValue(value))))
 		case "empty", "not empty":
 			text := b.metadataText(path)
 			empty := "(" + b.emptyText(text) + " OR " + text + " = '[]' OR " + text + " = '{}')"

@@ -38,27 +38,7 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 		return nil, err
 	}
 	kind := tableKind(baseName, datasetID)
-	vectorSize := 0
-	for _, chunk := range chunks {
-		vectorSize = vectorDimension(chunk)
-		if vectorSize > 0 {
-			break
-		}
-	}
-	exists, err := e.ChunkStoreExists(ctx, baseName, datasetID)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		if err := e.CreateChunkStore(ctx, baseName, datasetID, vectorSize, "", ""); err != nil {
-			return nil, err
-		}
-	} else if vectorSize > 0 {
-		if err := e.ensureVectorColumnAndIndex(ctx, baseName, vectorSize); err != nil {
-			return nil, err
-		}
-	}
-
+	var err error
 	fieldNames := map[string]bool{}
 	normalized := make([]map[string]interface{}, 0, len(chunks))
 	for _, chunk := range chunks {
@@ -70,6 +50,9 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 			documentID := stringValue(chunk["skill_id"])
 			if documentID == "" {
 				documentID = stringValue(chunk["id"])
+			}
+			if documentID == "" {
+				return nil, fmt.Errorf("skill identifier cannot be empty")
 			}
 			document, err = normalizeSkill(chunk, documentID)
 		default:
@@ -94,7 +77,16 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 		}
 		normalized = append(normalized, document)
 	}
-	if err := e.ensureDynamicColumns(ctx, baseName, slices.Sorted(maps.Keys(fieldNames))); err != nil {
+	ready, err := e.ChunkStoreExists(ctx, baseName, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	if !ready {
+		if err := e.CreateChunkStore(ctx, baseName, datasetID, 0, "", ""); err != nil {
+			return nil, err
+		}
+	}
+	if err := e.ensureDynamicColumns(ctx, baseName, kind, slices.Sorted(maps.Keys(fieldNames))); err != nil {
 		return nil, err
 	}
 	tx, err := e.db.BeginTx(ctx, nil)
@@ -229,7 +221,7 @@ func (e *Engine) GetChunk(ctx context.Context, baseName, chunkID string, dataset
 		}
 		return nil, nil
 	}
-	return e.decodeLogicalRow(rows[0], kind), nil
+	return e.decodeLogicalRow(rows[0], kind, ""), nil
 }
 
 // UpdateChunks updates rows while retaining the dataset-level scope the shared
@@ -286,6 +278,9 @@ func (e *Engine) UpdateChunks(ctx context.Context, condition, newValue map[strin
 				continue
 			}
 		}
+		if (kind == "chunk" && key == "kb_id") || (kind == "memory" && key == "memory_id") {
+			return fmt.Errorf("opengauss: cannot update dataset field %q", key)
+		}
 		switch key {
 		case "id":
 			continue
@@ -294,6 +289,12 @@ func (e *Engine) UpdateChunks(ctx context.Context, condition, newValue map[strin
 			case string:
 				if kind == "memory" {
 					remove = mapMemoryField(remove)
+				}
+				if (kind == "chunk" && remove == "kb_id") || (kind == "memory" && remove == "memory_id") {
+					return fmt.Errorf("opengauss: cannot reset dataset field %q", remove)
+				}
+				if kind == "memory" && remove == "content_ltks" {
+					setParts = append(setParts, "tokenized_content_ltks = DEFAULT")
 				}
 				if _, known := columns[remove]; !known {
 					return fmt.Errorf("opengauss: cannot remove unknown column %q", remove)

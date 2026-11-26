@@ -142,6 +142,9 @@ func encodeIntegerArray(columnName string, value interface{}) (interface{}, erro
 	flat := make([]int64, 0, len(values))
 	for _, item := range values {
 		if nested, ok := interfaceSlice(item); ok {
+			if columnName == "position_int" && (len(nested) != 5 || len(flat)%5 != 0) {
+				return nil, fmt.Errorf("position must have five coordinates")
+			}
 			for _, inner := range nested {
 				number, ok := numberToInt64(inner)
 				if !ok {
@@ -156,6 +159,9 @@ func encodeIntegerArray(columnName string, value interface{}) (interface{}, erro
 			return nil, fmt.Errorf("non-integer element in %s", columnName)
 		}
 		flat = append(flat, number)
+	}
+	if columnName == "position_int" && len(flat)%5 != 0 {
+		return nil, fmt.Errorf("incomplete position coordinates")
 	}
 	return pq.Int64Array(flat), nil
 }
@@ -302,23 +308,6 @@ func encodeVector(value interface{}) (string, error) {
 		parts[i] = strconv.FormatFloat(float64(float32(number)), 'g', -1, 32)
 	}
 	return "[" + strings.Join(parts, ",") + "]", nil
-}
-
-// vectorDimension reports the embedding size a document carries, from its
-// q_N_vec column or content_embed length.
-func vectorDimension(document map[string]interface{}) int {
-	for key, value := range document {
-		if matches := vectorColumnPattern.FindStringSubmatch(key); len(matches) == 2 {
-			dimension, _ := strconv.Atoi(matches[1])
-			return dimension
-		}
-		if key == "content_embed" {
-			if vector, ok := floatSlice(value); ok {
-				return len(vector)
-			}
-		}
-	}
-	return 0
 }
 
 // sortedColumns lists a document's columns in sorted order, keeping INSERT

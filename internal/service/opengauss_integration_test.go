@@ -28,8 +28,8 @@ import (
 	"time"
 
 	"ragflow/internal/dao"
-	"ragflow/internal/engine/types"
 	"ragflow/internal/engine/opengauss"
+	"ragflow/internal/engine/types"
 	"ragflow/internal/entity"
 	"ragflow/internal/server/config"
 	"ragflow/internal/service/nlp"
@@ -157,5 +157,46 @@ func TestOpenGaussRetrievalAcrossDatasets(t *testing.T) {
 			t.Fatalf("incorrect citation: %+v", row)
 		}
 		seen[kb] = true
+	}
+}
+
+func TestOpenGaussMetadataBeyondFirstPage(t *testing.T) {
+	store := openGaussTestEngine(t)
+	ctx := t.Context()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.SetMaxOpenConns(1)
+	defer conn.Close()
+	if err := db.AutoMigrate(&entity.Knowledgebase{}); err != nil {
+		t.Fatal(err)
+	}
+	tenant := strconv.FormatInt(time.Now().UnixNano(), 10)
+	if err := db.Create(&entity.Knowledgebase{ID: "kb", TenantID: tenant, Name: "reports"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	previous := dao.DB
+	dao.DB = db
+	defer func() { dao.DB = previous }()
+	defer store.DropMetadataStore(ctx, tenant)
+	for start := 0; start <= 10000; start += 500 {
+		var batch []map[string]any
+		for i := start; i < min(start+500, 10001); i++ {
+			id := fmt.Sprintf("%05d", i)
+			batch = append(batch, map[string]any{"kb_id": "kb", "id": id, "doc_id": id, "meta_fields": map[string]any{"key": id}})
+		}
+		if _, err := store.InsertMetadata(ctx, batch, tenant); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := NewMetadataServiceForTest(dao.NewKnowledgebaseDAO(), store)
+	result, err := svc.GetFlattedMetaByKBs(ctx, []string{"kb"})
+	if err != nil || len(result["key"]) != 10001 || len(result["key"]["10000"]) != 1 {
+		t.Fatalf("flattened %d rows, err %v", len(result["key"]), err)
 	}
 }

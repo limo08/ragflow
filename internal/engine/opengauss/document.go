@@ -35,33 +35,12 @@ func (e *Engine) IndexDocument(ctx context.Context, indexName, docID string, doc
 	if !ok {
 		return fmt.Errorf("invalid document type %T", doc)
 	}
-	ready, err := e.ChunkStoreExists(ctx, indexName, "skill")
-	if err != nil {
-		return err
+	if stringValue(document["skill_id"]) == "" {
+		document = copyMap(document)
+		document["skill_id"] = docID
 	}
-	vectorSize := vectorDimension(document)
-	if !ready {
-		if err := e.CreateChunkStore(ctx, indexName, "skill", vectorSize, "", ""); err != nil {
-			return err
-		}
-	} else if vectorSize > 0 {
-		if err := e.ensureVectorColumnAndIndex(ctx, indexName, vectorSize); err != nil {
-			return err
-		}
-	}
-	normalized, err := normalizeSkill(document, docID)
-	if err != nil {
-		return err
-	}
-	tx, err := e.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := e.insertGroups(ctx, tx, indexName, "skill", []map[string]interface{}{normalized}); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := e.InsertChunks(ctx, []map[string]interface{}{document}, indexName, "skill", "")
+	return err
 }
 
 // BulkIndex indexes skill documents in a single transaction.
@@ -73,73 +52,28 @@ func (e *Engine) BulkIndex(ctx context.Context, indexName string, docs []interfa
 	if !strings.HasPrefix(indexName, "skill_") {
 		return nil, fmt.Errorf("BulkIndex is supported only for skill tables")
 	}
-	vectorSize := 0
+	rows := make([]map[string]interface{}, 0, len(docs))
 	for _, raw := range docs {
-		if document, ok := raw.(map[string]interface{}); ok {
-			docID := stringValue(document["skill_id"])
-			if docID == "" {
-				docID = stringValue(document["id"])
-			}
-			if docID == "" {
-				return nil, fmt.Errorf("document identifier cannot be empty")
-			}
-			if vectorSize == 0 {
-				vectorSize = vectorDimension(document)
-			}
-		}
-	}
-	ready, err := e.ChunkStoreExists(ctx, indexName, "skill")
-	if err != nil {
-		return nil, err
-	}
-	if !ready {
-		if err := e.CreateChunkStore(ctx, indexName, "skill", vectorSize, "", ""); err != nil {
-			return nil, err
-		}
-	} else if vectorSize > 0 {
-		if err := e.ensureVectorColumnAndIndex(ctx, indexName, vectorSize); err != nil {
-			return nil, err
-		}
-	}
-	normalized := make([]map[string]interface{}, 0, len(docs))
-	for _, raw := range docs {
-		document, ok := raw.(map[string]interface{})
+		row, ok := raw.(map[string]interface{})
 		if !ok {
-			continue
+			return nil, fmt.Errorf("invalid skill document type %T", raw)
 		}
-		docID := stringValue(document["skill_id"])
-		if docID == "" {
-			docID = stringValue(document["id"])
-		}
-		row, normalizeErr := normalizeSkill(document, docID)
-		if normalizeErr != nil {
-			return nil, normalizeErr
-		}
-		normalized = append(normalized, row)
+		rows = append(rows, row)
 	}
-	tx, err := e.db.BeginTx(ctx, nil)
-	if err != nil {
+	if _, err := e.InsertChunks(ctx, rows, indexName, "skill", ""); err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	if err := e.insertGroups(ctx, tx, indexName, "skill", normalized); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return map[string]interface{}{"inserted": len(normalized)}, nil
+	return map[string]interface{}{"inserted": len(rows)}, nil
 }
 
-// DeleteDocument deletes a skill by primary key; the slash-folded variant
-// covers callers that mangle skill ids into path-safe forms.
+// DeleteDocument deletes a document by its exact primary key.
 func (e *Engine) DeleteDocument(ctx context.Context, indexName, docID string) error {
 	indexName = physicalTableName(indexName)
 	if err := validateIdentifier(indexName); err != nil {
 		return err
 	}
 	if strings.HasPrefix(indexName, "skill_") {
-		_, err := e.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE skill_id = $1 OR replace(skill_id, '/', '_') = $2", quoteIdent(indexName)), docID, docID)
+		_, err := e.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE skill_id = $1", quoteIdent(indexName)), docID)
 		return err
 	}
 	_, err := e.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE id = $1", quoteIdent(indexName)), docID)

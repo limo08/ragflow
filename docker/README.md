@@ -45,6 +45,8 @@ Keep the existing `DB_TYPE` setting for that database.
 
 The engine stores chunks and memory messages in the configured schema. It
 ranks tokenized text with DataVec BM25 and uses HNSW for cosine search.
+Chat SQL supports single-table reports scoped to authorized datasets. Queries
+with joins, subqueries or common table expressions fall back to retrieval.
 For data indexed by the older Python adapter, re-index into the new schema.
 
 ### Quick start

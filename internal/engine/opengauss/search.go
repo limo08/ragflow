@@ -76,9 +76,9 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 	if plan.fusion != nil {
 		textWeight, vectorWeight := fusionWeights(plan.fusion)
 		if vectorWeight <= 0 {
-			plan.dense, plan.fusion = nil, nil
+			plan.dense = nil
 		} else if textWeight <= 0 {
-			plan.text, plan.fusion = nil, nil
+			plan.text = nil
 		}
 	}
 
@@ -99,6 +99,11 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 		tableOffset = 0
 	}
 
+	type projectionGroup struct {
+		chunks []map[string]interface{}
+		hidden []string
+	}
+	var projectedGroups []projectionGroup
 	result := &types.SearchResult{Chunks: []map[string]interface{}{}}
 	for _, name := range tableNames {
 		tableName := physicalTableName(name)
@@ -113,7 +118,11 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 			continue
 		}
 		kind := tableKind(tableName, req.KbIDs...)
-		output := buildSearchOutput(req.SelectFields, kind, columns, scored, hiddenSortFields)
+		vectorColumn := ""
+		if kind == "memory" && plan.dense != nil {
+			vectorColumn = plan.dense.VectorColumnName
+		}
+		output := buildSearchOutput(req.SelectFields, kind, columns, scored, hiddenSortFields, vectorColumn)
 		if kind == "skill" && len(req.SelectFields) == 0 {
 			output = []string{"*"}
 		}
@@ -138,7 +147,17 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 		if err != nil {
 			return nil, err
 		}
-		result.Chunks = append(result.Chunks, chunks...)
+		decoded := e.decodeRows(chunks, kind, vectorColumn)
+		result.Chunks = append(result.Chunks, decoded...)
+		if len(hiddenSortFields) > 0 && !slices.Contains(output, "*") {
+			var hidden []string
+			for _, field := range hiddenSortFields {
+				if field != identifierColumn(kind) && !(scored && kind == "chunk" && (field == "pagerank_fea" || field == "kb_id")) {
+					hidden = append(hidden, field)
+				}
+			}
+			projectedGroups = append(projectedGroups, projectionGroup{decoded, hidden})
+		}
 		result.Total += total
 	}
 	if result.Total == 0 {
@@ -156,9 +175,11 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 			page.Limit = min(common.PositiveOr(page.Limit, 30), n-max(page.Offset, 0))
 		}
 		result.Chunks = mergeSearchChunks(result.Chunks, &page, scored)
-		for _, chunk := range result.Chunks {
-			for _, field := range hiddenSortFields {
-				delete(chunk, field)
+		for _, group := range projectedGroups {
+			for _, chunk := range group.chunks {
+				for _, field := range group.hidden {
+					delete(chunk, field)
+				}
 			}
 		}
 	} else if scored {
@@ -190,7 +211,7 @@ func (e *Engine) searchTable(ctx context.Context, tableName, kind string, column
 	case plan.text != nil && plan.dense != nil:
 		return e.searchFusion(ctx, tableName, kind, output, filterSQL, filterArgs, offset, limit, plan)
 	case plan.dense != nil:
-		return e.searchVector(ctx, tableName, kind, output, filterSQL, filterArgs, offset, limit, plan.dense)
+		return e.searchVector(ctx, tableName, kind, output, filterSQL, filterArgs, offset, limit, plan)
 	case plan.text != nil:
 		return e.searchFullText(ctx, tableName, kind, output, filterSQL, filterArgs, offset, limit, plan)
 	default:
@@ -202,7 +223,7 @@ func (e *Engine) searchTable(ctx context.Context, tableName, kind string, column
 // keeping only what exists (get_fields fills the gaps with nil on read),
 // always selecting the row identifier, and adding pagerank_fea for scored
 // chunk searches so the post-sort can fold it into the score.
-func buildSearchOutput(selectFields []string, kind string, columns map[string]columnMeta, scored bool, hiddenSortFields []string) []string {
+func buildSearchOutput(selectFields []string, kind string, columns map[string]columnMeta, scored bool, hiddenSortFields []string, vectorColumn string) []string {
 	allColumns := false
 	fields := make([]string, 0, len(selectFields)+3)
 	for _, field := range selectFields {
@@ -218,10 +239,18 @@ func buildSearchOutput(selectFields []string, kind string, columns map[string]co
 	if allColumns {
 		return []string{"*"}
 	}
+	fields = append(fields, hiddenSortFields...)
 	if kind == "memory" {
 		for i, field := range fields {
 			if field == "content_embed" {
-				fields[i] = memoryVectorColumn(columns)
+				fields[i] = vectorColumn
+				if vectorColumn == "" {
+					for column := range columns {
+						if vectorColumnPattern.MatchString(column) {
+							fields = append(fields, column)
+						}
+					}
+				}
 				continue
 			}
 			fields[i] = mapMemoryField(field)
@@ -231,7 +260,6 @@ func buildSearchOutput(selectFields []string, kind string, columns map[string]co
 	if scored && kind == "chunk" {
 		fields = append(fields, "pagerank_fea")
 	}
-	fields = append(fields, hiddenSortFields...)
 	output := make([]string, 0, len(fields))
 	for _, field := range fields {
 		if field == "" {
@@ -280,12 +308,13 @@ func (e *Engine) searchFullText(ctx context.Context, tableName, kind string, out
 	if err != nil {
 		return nil, 0, err
 	}
-	return e.dataVecPage(ctx, kind, scan, args.values, offset, limit, plan.text.TopN, true)
+	return e.dataVecPage(ctx, kind, scan, args.values, offset, limit, plan.topN(), true)
 }
 
 // searchVector runs the dense path over the expression's q_N_vec column,
 // ordered by distance-derived similarity.
-func (e *Engine) searchVector(ctx context.Context, tableName, kind string, output []string, filterSQL string, filterArgs []interface{}, offset, limit int, dense *types.MatchDenseExpr) ([]map[string]interface{}, int64, error) {
+func (e *Engine) searchVector(ctx context.Context, tableName, kind string, output []string, filterSQL string, filterArgs []interface{}, offset, limit int, plan searchPlan) ([]map[string]interface{}, int64, error) {
+	dense := plan.dense
 	if err := validateVectorExpr(dense); err != nil {
 		return nil, 0, err
 	}
@@ -300,7 +329,7 @@ func (e *Engine) searchVector(ctx context.Context, tableName, kind string, outpu
 		return nil, 0, err
 	}
 	scan := fmt.Sprintf("SELECT * FROM (%s) AS candidates ORDER BY _score DESC", cte)
-	return e.dataVecPage(ctx, kind, scan, args.values, offset, limit, dense.TopN, false)
+	return e.dataVecPage(ctx, kind, scan, args.values, offset, limit, plan.topN(), false)
 }
 
 // vectorCTE builds the pure KNN scan. The distance expression never enters an
@@ -415,21 +444,11 @@ func (e *Engine) searchFilterOnly(ctx context.Context, tableName, kind string, o
 	if err != nil {
 		return nil, 0, fmt.Errorf("opengauss: filter search %s: %w", tableName, err)
 	}
-	return e.decodeRows(rows, kind), count, nil
+	return rows, count, nil
 }
 
 // buildOrderBy renders the ORDER BY clause, mapping memory field names to
 // columns and rejecting sort fields the table does not carry.
-func memoryVectorColumn(columns map[string]columnMeta) string {
-	best := ""
-	for column := range columns {
-		if vectorColumnPattern.MatchString(column) && (best == "" || column < best) {
-			best = column
-		}
-	}
-	return best
-}
-
 func buildOrderBy(orderBy *types.OrderByExpr, kind string, columns map[string]columnMeta) (string, error) {
 	if orderBy == nil || len(orderBy.Fields) == 0 {
 		return "", nil
@@ -447,9 +466,9 @@ func buildOrderBy(orderBy *types.OrderByExpr, kind string, columns map[string]co
 		if integerArrayColumns[column] {
 			expression = fmt.Sprintf("(SELECT AVG(element) FROM unnest(%s) AS element)", expression)
 		}
-		direction := "ASC"
+		direction := "ASC NULLS LAST"
 		if order.Type == types.SortDesc {
-			direction = "DESC"
+			direction = "DESC NULLS FIRST"
 		}
 		parts = append(parts, expression+" "+direction)
 	}
@@ -512,7 +531,7 @@ func parseSearchPlan(expressions []interface{}) searchPlan {
 
 func (plan searchPlan) topN() int {
 	switch {
-	case plan.fusion != nil:
+	case plan.fusion != nil && plan.fusion.TopN > 0:
 		return plan.fusion.TopN
 	case plan.dense != nil:
 		return plan.dense.TopN
@@ -587,10 +606,10 @@ func scoredChunkSortKey(chunk map[string]interface{}) float64 {
 }
 
 // decodeRows decodes each physical row into logical field names.
-func (e *Engine) decodeRows(rows []map[string]interface{}, kind string) []map[string]interface{} {
+func (e *Engine) decodeRows(rows []map[string]interface{}, kind, preferredVector string) []map[string]interface{} {
 	result := make([]map[string]interface{}, len(rows))
 	for i, row := range rows {
-		result[i] = e.decodeLogicalRow(row, kind)
+		result[i] = e.decodeLogicalRow(row, kind, preferredVector)
 	}
 	return result
 }
@@ -621,17 +640,17 @@ func mergeSearchChunks(chunks []map[string]interface{}, req *types.SearchRequest
 	return chunks[offset:end]
 }
 
-// compareSearchValues orders two sort-field values, with nil sorting first;
+// compareSearchValues orders two sort-field values, with nil sorting last;
 // zero means equal or unordered.
 func compareSearchValues(left, right interface{}, field string) int {
 	if left == nil {
 		if right == nil {
 			return 0
 		}
-		return -1
+		return 1
 	}
 	if right == nil {
-		return 1
+		return -1
 	}
 	leftNumber, leftNumeric := searchSortNumber(left, field)
 	rightNumber, rightNumeric := searchSortNumber(right, field)
@@ -685,7 +704,7 @@ func formatFloat(value float64) string { return strconv.FormatFloat(value, 'g', 
 // searchHiddenSortFields lists ORDER BY fields missing from SelectFields, so
 // merged SQL can still sort by them before the page window drops rows.
 func searchHiddenSortFields(req *types.SearchRequest, mergeTables bool) []string {
-	if !mergeTables || req.OrderBy == nil || len(req.OrderBy.Fields) == 0 || len(req.SelectFields) == 0 || slices.Contains(req.SelectFields, "*") {
+	if !mergeTables || req.OrderBy == nil || len(req.OrderBy.Fields) == 0 || slices.Contains(req.SelectFields, "*") {
 		return nil
 	}
 	fields := make([]string, 0, len(req.OrderBy.Fields))
@@ -744,5 +763,5 @@ func (e *Engine) dataVecPage(ctx context.Context, kind, scan string, args []inte
 	for _, row := range rows {
 		delete(row, "__total")
 	}
-	return e.decodeRows(rows, kind), total, nil
+	return rows, total, nil
 }

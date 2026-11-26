@@ -30,6 +30,7 @@ import (
 	"ragflow/internal/common"
 	"ragflow/internal/compliance"
 	"ragflow/internal/engine"
+	"ragflow/internal/engine/opengauss"
 	"ragflow/internal/entity"
 	modelModule "ragflow/internal/entity/models"
 	"ragflow/internal/permission"
@@ -4223,6 +4224,17 @@ func scanScalarWords(sqlText string, dialect sqlScanDialect) (words []scalarWord
 // be scoped safely (set operations, unterminated literals/comments). Callers
 // must not execute the SQL when it is false.
 func addKBFilter(sqlText, engineName string, kbs []*entity.Knowledgebase) (string, bool) {
+	if engineName == string(engine.EngineOpenGauss) {
+		datasets := make(map[string][]string)
+		for _, kb := range kbs {
+			if kb == nil || kb.TenantID == "" || !isValidUUID(kb.ID) {
+				return "", false
+			}
+			table := "ragflow_" + kb.TenantID
+			datasets[table] = append(datasets[table], kb.ID)
+		}
+		return opengauss.ScopeChatSQL(sqlText, datasets)
+	}
 	if engineName == "infinity" || len(kbs) == 0 {
 		return sqlText, true
 	}

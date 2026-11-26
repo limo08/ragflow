@@ -141,16 +141,41 @@ func findTokenMatches(text, tokenizedText string, keywordSet map[string]struct{}
 	candidates := make([]textMatch, 0)
 	for i := len(tokens) - 1; i >= 0; i-- {
 		token := tokens[i]
-		position := strings.LastIndex(text[:lastPosition], token)
-		if position < 0 {
+		span := lastFoldedToken(text[:lastPosition], token)
+		if span.end == 0 {
 			continue
 		}
-		if _, ok := keywordSet[token]; ok {
-			candidates = append(candidates, textMatch{start: position, end: position + len(token)})
+		if _, ok := keywordSet[strings.ToLower(token)]; ok {
+			candidates = append(candidates, span)
 		}
-		lastPosition = position
+		lastPosition = span.start
 	}
 	return selectMatches(candidates)
+}
+
+// Compare original UTF-8 spans so case folding cannot shift highlight offsets.
+func lastFoldedToken(text, token string) textMatch {
+	end, start := len(text), len(text)
+	for range token {
+		if start == 0 {
+			return textMatch{}
+		}
+		_, size := utf8.DecodeLastRuneInString(text[:start])
+		start -= size
+	}
+	for {
+		if strings.EqualFold(text[start:end], token) {
+			return textMatch{start: start, end: end}
+		}
+		if start == 0 {
+			break
+		}
+		_, size := utf8.DecodeLastRuneInString(text[:end])
+		end -= size
+		_, size = utf8.DecodeLastRuneInString(text[:start])
+		start -= size
+	}
+	return textMatch{}
 }
 
 // hasWordBoundaries reports whether a match starts and ends on non-word

@@ -20,35 +20,115 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"regexp"
-	"strings"
+	"slices"
+
+	pg "github.com/pganalyze/pg_query_go/v6"
+	parser "github.com/wasilibs/go-pgquery"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-var sqlLimitPattern = regexp.MustCompile(`(?i)\blimit\b`)
+func parseSelect(query string) (*pg.ParseResult, *pg.SelectStmt, error) {
+	tree, err := parser.Parse(query)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(tree.Stmts) != 1 || tree.Stmts[0].Stmt.GetSelectStmt() == nil {
+		return nil, nil, fmt.Errorf("opengauss: expected one SELECT statement")
+	}
+	return tree, tree.Stmts[0].Stmt.GetSelectStmt(), nil
+}
 
-// RunSQL executes the read-only SQL produced by the chat SQL-retrieval flow.
-// The service layer injects the kb_id filter before the SQL reaches the
-// engine (shared tables are not auto-scoped here). The SELECT/WITH prefix
-// check is a guardrail, not the read-only control: a data-modifying CTE
-// (WITH d AS (DELETE FROM ... RETURNING *) SELECT * FROM d) also starts with
-// WITH, so the statement runs inside a READ ONLY transaction the engine
-// always rolls back — the server itself rejects writes on that path.
+// ScopeChatSQL accepts a single-table report over an authorized tenant's chunk store.
+// The query and the dataset predicate are composed as syntax trees and emitted together.
+func ScopeChatSQL(query string, datasets map[string][]string) (string, bool) {
+	tree, stmt, err := parseSelect(query)
+	if err != nil || len(stmt.FromClause) != 1 || stmt.WithClause != nil || stmt.Larg != nil || stmt.Rarg != nil ||
+		stmt.IntoClause != nil || len(stmt.LockingClause) != 0 {
+		return "", false
+	}
+	table := stmt.FromClause[0].GetRangeVar()
+	if table == nil || table.Schemaname != "" || table.Catalogname != "" || len(table.GetAlias().GetColnames()) != 0 {
+		return "", false
+	}
+	ids := datasets[table.Relname]
+	if len(ids) == 0 || !reportExpression(stmt.ProtoReflect()) {
+		return "", false
+	}
+	values := make([]*pg.Node, 0, len(ids))
+	for _, id := range ids {
+		values = append(values, pg.MakeAConstStrNode(id, -1))
+	}
+	scope := pg.MakeAExprNode(pg.A_Expr_Kind_AEXPR_IN, []*pg.Node{pg.MakeStrNode("=")},
+		pg.MakeColumnRefNode([]*pg.Node{pg.MakeStrNode("kb_id")}, -1), pg.MakeListNode(values), -1)
+	if stmt.WhereClause != nil {
+		scope = pg.MakeBoolExprNode(pg.BoolExprType_AND_EXPR, []*pg.Node{stmt.WhereClause, scope}, -1)
+	}
+	stmt.WhereClause = scope
+	sqlText, err := parser.Deparse(tree)
+	return sqlText, err == nil
+}
+
+// Only scalar report expressions and built-in aggregates can operate on the scoped rows.
+func reportExpression(msg protoreflect.Message) bool {
+	switch node := msg.Interface().(type) {
+	case *pg.FuncCall:
+		if len(node.Funcname) != 1 || !slices.Contains([]string{"count", "sum", "avg", "min", "max", "round", "lower", "upper", "length"}, node.Funcname[0].GetString_().GetSval()) {
+			return false
+		}
+		node.Funcname = append([]*pg.Node{pg.MakeStrNode("pg_catalog")}, node.Funcname...)
+	case *pg.SortBy:
+		if len(node.UseOp) != 0 {
+			return false
+		}
+	case *pg.A_Expr:
+		if len(node.Name) != 1 || !slices.Contains([]string{"=", "<>", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "~~", "!~~", "~~*", "!~~*", "BETWEEN", "NOT BETWEEN"}, node.Name[0].GetString_().GetSval()) {
+			return false
+		}
+	case *pg.SelectStmt, *pg.Node, *pg.RangeVar, *pg.Alias, *pg.ResTarget, *pg.ColumnRef, *pg.A_Star, *pg.A_Const,
+		*pg.Integer, *pg.Float, *pg.Boolean, *pg.String, *pg.List, *pg.BoolExpr, *pg.NullTest, *pg.BooleanTest,
+		*pg.CaseExpr, *pg.CaseWhen, *pg.CoalesceExpr:
+	default:
+		return false
+	}
+	ok := true
+	msg.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		if field.Kind() != protoreflect.MessageKind {
+			return true
+		}
+		if field.IsList() {
+			list := value.List()
+			for i := 0; i < list.Len(); i++ {
+				if !reportExpression(list.Get(i).Message()) {
+					ok = false
+					break
+				}
+			}
+		} else {
+			ok = reportExpression(value.Message())
+		}
+		return ok
+	})
+	return ok
+}
+
+// RunSQL executes a single read-only report with a default outer row limit.
 func (e *Engine) RunSQL(ctx context.Context, sqlText string, format string) ([]map[string]interface{}, error) {
-	normalized := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sqlText), ";"))
-	if strings.Contains(normalized, ";") {
-		return nil, fmt.Errorf("multiple statements are not allowed")
+	tree, stmt, err := parseSelect(sqlText)
+	if err != nil {
+		return nil, err
 	}
-	lower := strings.ToLower(normalized)
-	if !strings.HasPrefix(lower, "select ") && !strings.HasPrefix(lower, "with ") {
-		return nil, fmt.Errorf("only SELECT and WITH statements are allowed")
+	if stmt.LimitCount == nil || stmt.LimitCount.GetAConst().GetIsnull() {
+		stmt.LimitCount = pg.MakeAConstIntNode(1024, -1)
+		stmt.LimitOption = pg.LimitOption_LIMIT_OPTION_COUNT
 	}
-	if !sqlLimitPattern.MatchString(normalized) {
-		normalized += " LIMIT 1024"
+	query, err := parser.Deparse(tree)
+	if err != nil {
+		return nil, err
 	}
 	tx, err := e.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, fmt.Errorf("opengauss: begin read-only sql transaction: %w", err)
+		return nil, err
 	}
 	defer tx.Rollback()
-	return queryRowsTx(ctx, tx, normalized)
+	return queryRowsTx(ctx, tx, query)
 }

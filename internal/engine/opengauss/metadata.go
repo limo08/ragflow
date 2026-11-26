@@ -58,8 +58,7 @@ func (e *Engine) CreateMetadataStore(ctx context.Context, tenantID string) error
 	return e.ensureRegularIndex(ctx, tableName, "kb_id")
 }
 
-// InsertMetadata stores metadata rows with the same delete-then-insert
-// replacement the chunk path uses (id is the primary key).
+// InsertMetadata upserts metadata rows by document ID.
 func (e *Engine) InsertMetadata(ctx context.Context, metadata []map[string]interface{}, tenantID string) ([]string, error) {
 	if len(metadata) == 0 {
 		return []string{}, nil
@@ -68,14 +67,8 @@ func (e *Engine) InsertMetadata(ctx context.Context, metadata []map[string]inter
 	if err != nil {
 		return nil, err
 	}
-	exists, err := e.tableExists(ctx, tableName)
-	if err != nil {
+	if err := e.CreateMetadataStore(ctx, tenantID); err != nil {
 		return nil, err
-	}
-	if !exists {
-		if err := e.CreateMetadataStore(ctx, tenantID); err != nil {
-			return nil, err
-		}
 	}
 	rows := make([]map[string]interface{}, 0, len(metadata))
 	for _, document := range metadata {
@@ -182,16 +175,21 @@ func (e *Engine) DeleteMetadataKeys(ctx context.Context, docID, datasetID string
 	if err != nil {
 		return err
 	}
+	tx, err := e.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	var raw string
-	if err := e.db.QueryRowContext(ctx,
-		fmt.Sprintf("SELECT meta_fields FROM %s WHERE id = $1 AND kb_id = $2 LIMIT 1", quoteIdent(tableName)),
+	if err := tx.QueryRowContext(ctx,
+		fmt.Sprintf("SELECT meta_fields FROM %s WHERE id = $1 AND kb_id = $2 FOR UPDATE", quoteIdent(tableName)),
 		docID, datasetID).Scan(&raw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: %s", types.ErrDocumentNotFound, docID)
 		}
 		return err
 	}
-	fields := make(map[string]interface{})
+	fields := make(map[string]json.RawMessage)
 	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
 		return fmt.Errorf("decode metadata for document %s: %w", docID, err)
 	}
@@ -199,15 +197,18 @@ func (e *Engine) DeleteMetadataKeys(ctx context.Context, docID, datasetID string
 		delete(fields, key)
 	}
 	if len(fields) == 0 {
-		_, err := e.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE id = $1 AND kb_id = $2", quoteIdent(tableName)), docID, datasetID)
-		return err
+		_, err = tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE id = $1 AND kb_id = $2", quoteIdent(tableName)), docID, datasetID)
+	} else {
+		encoded, encodeErr := json.Marshal(fields)
+		if encodeErr != nil {
+			return encodeErr
+		}
+		_, err = tx.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET meta_fields = $1 WHERE id = $2 AND kb_id = $3", quoteIdent(tableName)), string(encoded), docID, datasetID)
 	}
-	encoded, err := json.Marshal(fields)
 	if err != nil {
 		return err
 	}
-	_, err = e.db.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET meta_fields = $1 WHERE id = $2 AND kb_id = $3", quoteIdent(tableName)), string(encoded), docID, datasetID)
-	return err
+	return tx.Commit()
 }
 
 // DropMetadataStore drops a tenant's metadata table.
@@ -254,8 +255,13 @@ func (e *Engine) SearchMetadata(ctx context.Context, req *types.SearchMetadataRe
 	if err != nil {
 		return nil, err
 	}
+	tx, err := e.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
 	var total int64
-	if err := e.db.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		fmt.Sprintf("SELECT COUNT(id) FROM %s WHERE %s", quoteIdent(tableName), whereSQL),
 		args...).Scan(&total); err != nil {
 		return nil, fmt.Errorf("opengauss: count metadata %s: %w", tableName, err)
@@ -269,11 +275,11 @@ func (e *Engine) SearchMetadata(ctx context.Context, req *types.SearchMetadataRe
 	}
 	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s%s LIMIT %d OFFSET %d",
 		selectFieldsSQL(output), quoteIdent(tableName), whereSQL, orderSQL, common.PositiveOr(req.Limit, 30), max(req.Offset, 0))
-	rows, err := e.queryRows(ctx, query, args...)
+	rows, err := queryRowsTx(ctx, tx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("opengauss: search metadata %s: %w", tableName, err)
 	}
-	return &types.SearchMetadataResult{MetadataRecords: e.decodeRows(rows, "metadata"), Total: total}, nil
+	return &types.SearchMetadataResult{MetadataRecords: e.decodeRows(rows, "metadata", ""), Total: total}, nil
 }
 
 // buildMetadataOutput projects the requested fields onto the live columns; a
@@ -298,8 +304,7 @@ func buildMetadataOutput(selectFields []string, columns map[string]columnMeta) [
 
 // FilterDocIdsByMetaPushdown is not implemented: meta_fields is stored as
 // text, so a push-down predicate would cast the whole table to jsonb. The
-// caller falls back to in-memory filtering, which is correct and bounded by
-// the metadata page size.
+// service pages through the selected datasets for in-memory filtering.
 func (e *Engine) FilterDocIdsByMetaPushdown(ctx context.Context, sqlDB *gorm.DB, kbIDs []string, conditions []map[string]interface{}, logic string) []string {
 	return nil
 }

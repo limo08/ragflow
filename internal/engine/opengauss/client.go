@@ -21,6 +21,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -29,7 +30,7 @@ import (
 	"ragflow/internal/common"
 	"ragflow/internal/server/config"
 
-	_ "gitcode.com/opengauss/openGauss-connector-go-pq"
+	pq "gitcode.com/opengauss/openGauss-connector-go-pq"
 	"go.uber.org/zap"
 )
 
@@ -73,11 +74,9 @@ func NewEngine(cfg config.OpenGaussConfig) (*Engine, error) {
 	if err := validateIdentifier(cfg.Schema); err != nil {
 		return nil, fmt.Errorf("opengauss schema: %w", err)
 	}
-	dsn := connectionString(cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database, cfg.SSLMode)
-	dsn += " search_path=" + quoteDSNValue(quoteIdent(cfg.Schema))
-	db, err := sql.Open("opengauss", dsn)
+	db, err := openPool(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("opengauss: open: %w", err)
+		return nil, err
 	}
 	poolSize := envInt("OPENGAUSS_POOL_SIZE", defaultPoolSize)
 	maxOverflow := envInt("OPENGAUSS_MAX_OVERFLOW", defaultMaxOverflow)
@@ -129,7 +128,39 @@ func NewEngine(cfg config.OpenGaussConfig) (*Engine, error) {
 	return e, nil
 }
 
-func connectionString(host string, port int, user, password, dbName, sslMode string) string {
+// The connector clears the socket deadline after authentication when connect_timeout is set.
+func openPool(cfg config.OpenGaussConfig) (*sql.DB, error) {
+	dsn := connectionString(cfg.Host, cfg.Port, cfg.User, cfg.Database, cfg.SSLMode)
+	options, err := pq.ParseConfig(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("opengauss connection configuration: %w", err)
+	}
+	options.Password = cfg.Password
+	options.RuntimeParams["search_path"] = quoteIdent(cfg.Schema)
+	dial := options.DialFunc
+	options.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		deadline := time.Now().Add(options.ConnectTimeout)
+		if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+			deadline = end
+		}
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if err := conn.SetDeadline(deadline); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}
+	connector, err := pq.NewConnectorConfig(options)
+	if err != nil {
+		return nil, err
+	}
+	return sql.OpenDB(connector), nil
+}
+
+func connectionString(host string, port int, user, dbName, sslMode string) string {
 	if sslMode == "" {
 		if isLocalDBHost(host) {
 			sslMode = "disable"
@@ -143,9 +174,6 @@ func connectionString(host string, port int, user, password, dbName, sslMode str
 		fmt.Sprintf("user=%s", quoteDSNValue(user)),
 		fmt.Sprintf("dbname=%s", quoteDSNValue(dbName)),
 		fmt.Sprintf("sslmode=%s", quoteDSNValue(sslMode)),
-	}
-	if password != "" {
-		parts = append(parts, fmt.Sprintf("password=%s", quoteDSNValue(password)))
 	}
 	parts = append(parts,
 		"connect_timeout=30",

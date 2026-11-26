@@ -61,6 +61,109 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 	}
 	defer engine.Close()
 	testStorageRoundTrip(t, engine)
+	t.Run("report limits and authorized rows", func(t *testing.T) {
+		ctx := t.Context()
+		rows, err := engine.RunSQL(ctx, "SELECT\n i AS \"limit\", 'a;b' AS label FROM generate_series(1,1030) i", "")
+		if err != nil || len(rows) != 1024 {
+			t.Fatalf("default outer limit: %d, %v", len(rows), err)
+		}
+		table := "ragflow_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		defer engine.DropChunkStore(ctx, table, "")
+		for _, kb := range []string{"east", "west"} {
+			if _, err := engine.InsertChunks(ctx, []map[string]any{{"id": "row"}}, table, kb, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		query, ok := ScopeChatSQL("select count(*) as n from "+table, map[string][]string{table: {"east"}})
+		if !ok {
+			t.Fatal("authorized report rejected")
+		}
+		rows, err = engine.RunSQL(ctx, query, "")
+		if err != nil || len(rows) != 1 || rows[0]["n"] != int64(1) {
+			t.Fatalf("authorized count: %v, %v", rows, err)
+		}
+	})
+	t.Run("multi-table sort with default projection", func(t *testing.T) {
+		ctx := t.Context()
+		prefix := "og_order_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		tables := []string{prefix + "_a", prefix + "_b"}
+		for i, table := range tables {
+			defer engine.DropChunkStore(ctx, table, "")
+			row := map[string]any{"id": strconv.Itoa(i), "doc_id": []string{"z", "a"}[i], "name": "dynamic"}
+			if i == 1 {
+				row["page_num_int"] = []int{2}
+			}
+			if _, err := engine.InsertChunks(ctx, []map[string]any{row}, table, "kb", ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tc := range []struct {
+			order *types.OrderByExpr
+			id    string
+		}{
+			{new(types.OrderByExpr).Asc("doc_id"), "1"}, {new(types.OrderByExpr).Asc("page_num_int"), "1"}, {new(types.OrderByExpr).Desc("page_num_int"), "0"},
+		} {
+			res, err := engine.Search(ctx, &types.SearchRequest{IndexNames: tables, KbIDs: []string{"kb"}, OrderBy: tc.order, Limit: 1})
+			if err != nil || len(res.Chunks) != 1 || len(res.Chunks[0]) != 1 || res.Chunks[0]["id"] != tc.id {
+				t.Fatalf("ordered page: %v, %v", res, err)
+			}
+		}
+	})
+	t.Run("skill identifiers and vector columns", func(t *testing.T) {
+		ctx := t.Context()
+		table := "skill_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		defer engine.DropChunkStore(ctx, table, "")
+		_, err := engine.BulkIndex(ctx, table, []any{map[string]any{"skill_id": "guide/setup", "q_2_vec": []float64{1, 0}}, map[string]any{"skill_id": "guide_setup", "q_3_vec": []float64{0, 1, 0}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := engine.DeleteDocument(ctx, table, "guide_setup"); err != nil {
+			t.Fatal(err)
+		}
+		if row, err := engine.GetChunk(ctx, table, "guide/setup", nil); err != nil || row == nil {
+			t.Fatalf("exact skill deletion lost sibling: %v", err)
+		}
+	})
+	t.Run("metadata key edits", func(t *testing.T) {
+		ctx := t.Context()
+		tenant := strconv.FormatInt(time.Now().UnixNano(), 10)
+		defer engine.DropMetadataStore(ctx, tenant)
+		_, err := engine.InsertMetadata(ctx, []map[string]any{{"id": "r", "kb_id": "kb", "meta_fields": `{"a":1,"b":2,"keep":9007199254740993}`}}, tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 2)
+		for _, key := range []string{"a", "b"} {
+			go func() { done <- engine.DeleteMetadataKeys(ctx, "r", "kb", []string{key}, tenant) }()
+		}
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		var raw string
+		if err := engine.db.QueryRowContext(ctx, "SELECT meta_fields FROM "+quoteIdent(metadataTableName(tenant))+" WHERE id='r'").Scan(&raw); err != nil || raw != `{"keep":9007199254740993}` {
+			t.Fatalf("metadata after key edits: %s, %v", raw, err)
+		}
+	})
+	t.Run("calendar and literal metadata filters", func(t *testing.T) {
+		ctx := t.Context()
+		table := "og_dates_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		defer engine.DropChunkStore(ctx, table, "")
+		_, err := engine.InsertChunks(ctx, []map[string]any{
+			{"id": "good", "metadata": map[string]any{"day": "2024-02-29", "name": "a%_z"}},
+			{"id": "invalid", "metadata": map[string]any{"day": "2025-02-29", "name": "abc"}},
+		}, table, "kb", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, condition := range []map[string]any{{"name": "day", "comparison_operator": "after", "value": "2024-02-28"}, {"name": "name", "comparison_operator": "start with", "value": "a%_"}} {
+			result, err := engine.Search(ctx, &types.SearchRequest{IndexNames: []string{table}, KbIDs: []string{"kb"}, Filter: map[string]any{"metadata_filtering_conditions": map[string]any{"conditions": []any{condition}}}})
+			if err != nil || len(result.Chunks) != 1 || result.Chunks[0]["id"] != "good" {
+				t.Fatalf("metadata filter: %v, %v", result, err)
+			}
+		}
+	})
 	t.Run("dataset isolation and paging", func(t *testing.T) {
 		ctx := t.Context()
 		table := "og_scope_" + strconv.FormatInt(time.Now().UnixNano(), 10)
@@ -107,6 +210,11 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		hits, err := engine.Search(ctx, req)
 		if err != nil || len(hits.Chunks) != 1 || hits.Chunks[0]["id"] != "second" {
 			t.Fatalf("stale vector: %v %v", hits, err)
+		}
+		for _, edit := range []map[string]any{{"kb_id": "a"}, {"remove": "kb_id"}} {
+			if err := engine.UpdateChunks(ctx, map[string]any{"id": "same"}, edit, table, "b"); err == nil {
+				t.Fatal("dataset field was editable")
+			}
 		}
 		edit := map[string]interface{}{"remove": map[string]interface{}{"source_id": "source"}, "add": map[string]interface{}{"source_id": "new"}}
 		for i := 0; i < 2; i++ {
@@ -172,6 +280,9 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		if _, err := engine.db.ExecContext(ctx, "DROP INDEX "+quoteIdent(regularIndexName(table, "title_tks_bm25"))); err != nil {
 			t.Fatal(err)
 		}
+		if ready, err := engine.ChunkStoreExists(ctx, table, "kb"); err != nil || ready {
+			t.Fatalf("incomplete index set ready = %v, %v", ready, err)
+		}
 		req.MatchExprs = []interface{}{dense}
 		search(0)
 		req.MatchExprs = []interface{}{text, dense, fusion}
@@ -223,6 +334,10 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 			t.Fatalf("hybrid candidates = %v", ids)
 		}
 
+		fusion.FusionParams = map[string]any{"weights": "0,1"}
+		fusion.TopN, req.Offset = 1, 1
+		search(1)
+		fusion.FusionParams = map[string]any{"weights": "0.001,1"}
 		req.MatchExprs = []any{dense}
 		dense.ExtraOptions = nil
 		dense.TopN, req.Offset, req.Limit = 0, 1, 1
@@ -484,10 +599,27 @@ func testStorageRoundTrip(t *testing.T, engine *Engine) {
 		t.Fatalf("memory fusion hits = %#v", memoryFusion.Chunks)
 	}
 
+	for _, edit := range []map[string]any{{"memory_id": "other"}, {"remove": "memory_id"}} {
+		if err := engine.UpdateChunks(ctx, map[string]any{"id": memoryID + "_1"}, edit, memoryTable, memoryID); err == nil {
+			t.Fatal("memory ownership was editable")
+		}
+	}
+	if err := engine.UpdateChunks(ctx, map[string]any{"id": memoryID + "_1"}, map[string]any{"remove": "content"}, memoryTable, memoryID); err != nil {
+		t.Fatal(err)
+	}
+	var stale int
+	if err := engine.db.QueryRowContext(ctx, "SELECT count(*) FROM "+quoteIdent(memoryTable)+" WHERE length(tokenized_content_ltks)>0").Scan(&stale); err != nil || stale != 0 {
+		t.Fatalf("reset tokens: %d, %v", stale, err)
+	}
+
 	// --- Metadata store CRUD ---
 	tenant := "it" + suffix
 	defer engine.DropMetadataStore(ctx, tenant)
 	if err := engine.CreateMetadataStore(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	index := regularIndexName(metadataTableName(tenant), "kb_id")
+	if _, err := engine.db.ExecContext(ctx, "DROP INDEX "+quoteIdent(index)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := engine.InsertMetadata(ctx, []map[string]interface{}{
@@ -495,6 +627,9 @@ func testStorageRoundTrip(t *testing.T, engine *Engine) {
 			"meta_fields": map[string]interface{}{"year": 2026, "author": "it"}},
 	}, tenant); err != nil {
 		t.Fatal(err)
+	}
+	if ok, err := engine.indexExists(ctx, metadataTableName(tenant), index); err != nil || !ok {
+		t.Fatalf("metadata index missing after retry: %v", err)
 	}
 	metaResult, err := engine.SearchMetadata(ctx, &types.SearchMetadataRequest{
 		TenantID: tenant, Limit: 10, Filter: map[string]interface{}{"kb_id": dataset},
@@ -531,6 +666,9 @@ func testStorageRoundTrip(t *testing.T, engine *Engine) {
 		t.Fatal(err)
 	}
 	_ = remaining
+	if _, err := engine.InsertChunks(ctx, []map[string]any{{"id": "sibling"}}, table, "other", ""); err != nil {
+		t.Fatal(err)
+	}
 	if err := engine.DropChunkStore(ctx, table, dataset); err != nil {
 		t.Fatal(err)
 	}
@@ -541,6 +679,12 @@ func testStorageRoundTrip(t *testing.T, engine *Engine) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if ready, err := engine.ChunkStoreExists(ctx, table, "other"); err != nil || !ready {
+		t.Fatalf("shared store after drop: %v, %v", ready, err)
+	}
+	if row, err := engine.GetChunk(ctx, table, "sibling", []string{"other"}); err != nil || row == nil {
+		t.Fatalf("sibling after drop: %v, %v", row, err)
 	}
 	if len(filterResult.Chunks) != 0 {
 		t.Fatalf("rows survived dataset drop: %#v", filterResult.Chunks)
