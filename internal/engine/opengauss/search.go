@@ -104,6 +104,7 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 		hidden []string
 	}
 	var projectedGroups []projectionGroup
+	var orderedHits []orderedHit
 	var mergedOrderFields map[string]bool
 	result := &types.SearchResult{Chunks: []map[string]interface{}{}}
 	for _, name := range tableNames {
@@ -159,6 +160,26 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 			return nil, err
 		}
 		decoded := e.decodeRows(chunks, kind, vectorColumn)
+		if mergedOrderFields != nil && len(req.OrderBy.Fields) > 0 {
+			for i, row := range decoded {
+				keys := make([]any, len(req.OrderBy.Fields))
+				for j, order := range req.OrderBy.Fields {
+					column := order.Field
+					if kind == "memory" {
+						column = mapMemoryField(column)
+					}
+					if isTextColumn(columns[column].dataType) {
+						// ORDER BY uses the stored text, even for encoded keyword lists.
+						if raw, ok := chunks[i][column].(string); ok {
+							keys[j] = sortText(raw)
+						}
+					} else {
+						keys[j] = row[order.Field]
+					}
+				}
+				orderedHits = append(orderedHits, orderedHit{row, keys})
+			}
+		}
 		result.Chunks = append(result.Chunks, decoded...)
 		if len(hiddenSortFields) > 0 && !slices.Contains(output, "*") {
 			var hidden []string
@@ -192,7 +213,7 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 			}
 			page.Limit = min(common.PositiveOr(page.Limit, 30), n-max(page.Offset, 0))
 		}
-		result.Chunks = mergeSearchChunks(result.Chunks, &page, scored)
+		result.Chunks = mergeSearchChunks(result.Chunks, orderedHits, &page, scored)
 		for _, group := range projectedGroups {
 			for _, chunk := range group.chunks {
 				for _, field := range group.hidden {
@@ -326,6 +347,9 @@ func (e *Engine) searchFullText(ctx context.Context, tableName, kind string, out
 	if err != nil {
 		return nil, 0, err
 	}
+	if plan.fusion != nil && plan.text.TopN > 0 {
+		scan += fmt.Sprintf(" LIMIT %d", plan.text.TopN)
+	}
 	return e.dataVecPage(ctx, kind, scan, args.values, offset, limit, plan.topN(), true)
 }
 
@@ -341,7 +365,7 @@ func (e *Engine) searchVector(ctx context.Context, tableName, kind string, outpu
 		return nil, 0, err
 	}
 	args := &sqlArgs{}
-	cte, err := e.vectorCTE(tableName, output, filterSQL, filterArgs, dense, dense.TopN, denseSimilarity(dense), vector, args)
+	cte, err := e.vectorCTE(tableName, kind, output, filterSQL, filterArgs, dense, dense.TopN, denseSimilarity(dense), vector, args)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -350,7 +374,7 @@ func (e *Engine) searchVector(ctx context.Context, tableName, kind string, outpu
 
 // A positive candidate cap uses the distance operator directly for HNSW.
 // With no cap, every eligible row participates in the final ranking.
-func (e *Engine) vectorCTE(tableName string, output []string, filterSQL string, filterArgs []interface{}, dense *types.MatchDenseExpr, topn int, threshold float64, vector string, args *sqlArgs) (string, error) {
+func (e *Engine) vectorCTE(tableName, kind string, output []string, filterSQL string, filterArgs []interface{}, dense *types.MatchDenseExpr, topn int, threshold float64, vector string, args *sqlArgs) (string, error) {
 	if err := validateVectorExpr(dense); err != nil {
 		return "", err
 	}
@@ -361,7 +385,14 @@ func (e *Engine) vectorCTE(tableName string, output []string, filterSQL string, 
 	scoreExpr := fmt.Sprintf("(1 - (%s <=> $%d))", column, first)
 	inner := fmt.Sprintf("SELECT %s, %s AS _score FROM %s WHERE %s", selectFieldsSQL(output), scoreExpr, quoteIdent(tableName), filterPart)
 	if topn > 0 {
-		inner += fmt.Sprintf(" ORDER BY %s <=> $%d LIMIT %d", column, args.add(vector), topn)
+		// The distance-only ordering can use HNSW. Keep its boundary peers
+		// until the primary key can break the tie in the enclosing query.
+		inner += fmt.Sprintf(" ORDER BY %s <=> $%d FETCH FIRST %d ROWS WITH TIES", column, args.add(vector), topn)
+		order := "_score DESC, " + identifierColumn(kind)
+		if kind == "chunk" {
+			order += ", kb_id"
+		}
+		inner = fmt.Sprintf("SELECT * FROM (%s) AS peers ORDER BY %s LIMIT %d", inner, order, topn)
 	}
 	thresholdPlaceholder := args.add(threshold)
 	return fmt.Sprintf("SELECT * FROM (%s) AS knn WHERE _score >= $%d", inner, thresholdPlaceholder), nil
@@ -401,7 +432,7 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 	if _, ok := columns[plan.dense.VectorColumnName]; !ok {
 		vectorSQL = fmt.Sprintf("SELECT %s, 0::float8 AS _score FROM %s WHERE false", selectFieldsSQL(output), quoteIdent(tableName))
 	} else {
-		vectorSQL, err = e.vectorCTE(tableName, output, filterSQL, filterArgs, plan.dense, denseLimit, candidateThreshold, vector, args)
+		vectorSQL, err = e.vectorCTE(tableName, kind, output, filterSQL, filterArgs, plan.dense, denseLimit, candidateThreshold, vector, args)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -437,8 +468,13 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 // COUNT for the total plus one filtered, ordered select for the page.
 func (e *Engine) searchFilterOnly(ctx context.Context, tableName, kind string, output []string, filterSQL string, filterArgs []interface{}, orderSQL string, offset, limit int) ([]map[string]interface{}, int64, error) {
 	identifier := quoteIdent(identifierColumn(kind))
+	tx, err := e.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
 	var count int64
-	if err := e.db.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		fmt.Sprintf("SELECT COUNT(%s) FROM %s WHERE %s", identifier, quoteIdent(tableName), filterSQL),
 		filterArgs...).Scan(&count); err != nil {
 		return nil, 0, fmt.Errorf("opengauss: count %s: %w", tableName, err)
@@ -448,7 +484,7 @@ func (e *Engine) searchFilterOnly(ctx context.Context, tableName, kind string, o
 	}
 	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s%s LIMIT %d OFFSET %d",
 		selectFieldsSQL(output), quoteIdent(tableName), filterSQL, orderSQL, limit, offset)
-	rows, err := e.queryRows(ctx, query, filterArgs...)
+	rows, err := queryRowsTx(ctx, tx, query, filterArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("opengauss: filter search %s: %w", tableName, err)
 	}
@@ -484,7 +520,9 @@ func buildOrderBy(orderBy *types.OrderByExpr, kind string, columns map[string]co
 			keys = slices.Delete(keys, i, i+1)
 		}
 		expression := quoteIdent(column)
-		if integerArrayColumns[column] {
+		if mergedFields != nil && isTextColumn(columns[column].dataType) {
+			expression += ` COLLATE "C"`
+		} else if integerArrayColumns[column] {
 			expression = fmt.Sprintf("(SELECT AVG(element) FROM unnest(%s) AS element)", expression)
 		}
 		direction := "ASC NULLS LAST"
@@ -556,6 +594,9 @@ func parseSearchPlan(expressions []interface{}) searchPlan {
 func (plan searchPlan) topN() int {
 	switch {
 	case plan.fusion != nil && plan.fusion.TopN > 0:
+		if plan.dense == nil && plan.text != nil && plan.text.TopN > 0 {
+			return min(plan.text.TopN, plan.fusion.TopN)
+		}
 		return plan.fusion.TopN
 	case plan.dense != nil:
 		return plan.dense.TopN
@@ -638,15 +679,22 @@ func (e *Engine) decodeRows(rows []map[string]interface{}, kind, preferredVector
 	return result
 }
 
+type orderedHit struct {
+	row  map[string]any
+	keys []any
+}
+
+type sortText string
+
 // mergeSearchChunks sorts the merged multi-table result — by ranking key when
 // scored, otherwise by the request's ORDER BY — then applies the page window.
-func mergeSearchChunks(chunks []map[string]interface{}, req *types.SearchRequest, scored bool) []map[string]interface{} {
+func mergeSearchChunks(chunks []map[string]interface{}, hits []orderedHit, req *types.SearchRequest, scored bool) []map[string]interface{} {
 	if scored {
 		sortScoredChunks(chunks)
-	} else if req.OrderBy != nil && len(req.OrderBy.Fields) > 0 {
-		sort.SliceStable(chunks, func(i, j int) bool {
-			for _, order := range req.OrderBy.Fields {
-				comparison := compareSearchValues(chunks[i][order.Field], chunks[j][order.Field], order.Field)
+	} else if len(hits) > 0 {
+		sort.SliceStable(hits, func(i, j int) bool {
+			for k, order := range req.OrderBy.Fields {
+				comparison := compareSearchValues(hits[i].keys[k], hits[j].keys[k], order.Field)
 				if comparison == 0 {
 					continue
 				}
@@ -657,6 +705,9 @@ func mergeSearchChunks(chunks []map[string]interface{}, req *types.SearchRequest
 			}
 			return false
 		})
+		for i := range hits {
+			chunks[i] = hits[i].row
+		}
 	}
 	offset := min(max(req.Offset, 0), len(chunks))
 	limit := common.PositiveOr(req.Limit, 30)
@@ -675,6 +726,12 @@ func compareSearchValues(left, right interface{}, field string) int {
 	}
 	if right == nil {
 		return -1
+	}
+	if _, ok := left.(sortText); ok {
+		return strings.Compare(fmt.Sprint(left), fmt.Sprint(right))
+	}
+	if _, ok := right.(sortText); ok {
+		return strings.Compare(fmt.Sprint(left), fmt.Sprint(right))
 	}
 	leftNumber, leftNumeric := searchSortNumber(left, field)
 	rightNumber, rightNumeric := searchSortNumber(right, field)

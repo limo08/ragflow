@@ -137,9 +137,13 @@ func field(t *testing.T, b json.RawMessage, key string) string {
 }
 func (s suite) dataset(t *testing.T, suffix string) string {
 	t.Helper()
-	id := field(t, s.call(t, "POST", "/datasets", object{"name": s.prefix + suffix, "embedding_model": s.model, "parse_type": 1, "parser_id": "naive", "permission": "me"}), "id")
+	id := s.createDataset(t, suffix)
 	t.Cleanup(func() { s.call(t, "DELETE", "/datasets", object{"ids": []string{id}}) })
 	return id
+}
+func (s suite) createDataset(t *testing.T, suffix string) string {
+	t.Helper()
+	return field(t, s.call(t, "POST", "/datasets", object{"name": s.prefix + suffix, "embedding_model": s.model, "parse_type": 1, "parser_id": "naive", "permission": "me"}), "id")
 }
 func (s suite) upload(t *testing.T, kb, name, content string) string {
 	t.Helper()

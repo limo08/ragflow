@@ -4871,8 +4871,9 @@ func (s *ChatPipelineService) fetchAggregateChunks(
 	ctx context.Context,
 	docEngine engine.DocEngine,
 	tableName, originalSQL, expectedCol string,
-	kbIDs []string,
+	kbs []*entity.Knowledgebase,
 ) (chunks []map[string]interface{}, docAggs []map[string]interface{}) {
+	kbIDs := kbIDStrings(kbs)
 	multiKB := len(kbIDs) > 1
 
 	// Infinity's RunSQL rejects multi-KB (see infinity/sql.go:63-65).
@@ -4895,10 +4896,6 @@ func (s *ChatPipelineService) fetchAggregateChunks(
 
 	if len(kbIDs) == 0 {
 		return nil, nil
-	}
-	kbs := make([]*entity.Knowledgebase, len(kbIDs))
-	for i, kbID := range kbIDs {
-		kbs[i] = &entity.Knowledgebase{ID: kbID}
 	}
 	chunksSQL, ok = addKBFilter(chunksSQL, engineName, kbs)
 	if !ok {
@@ -5140,7 +5137,7 @@ func (s *ChatPipelineService) buildSQLReference(
 
 	// Source columns missing — try the aggregate secondary fetch.
 	if isAggregateSQL(originalSQL) {
-		chunks, docAggs := s.fetchAggregateChunks(ctx, docEngine, tableName, originalSQL, expectedCol, kbIDs)
+		chunks, docAggs := s.fetchAggregateChunks(ctx, docEngine, tableName, originalSQL, expectedCol, kbs)
 		if len(chunks) > 0 {
 			ref["chunks"] = chunksFormat(chunks)
 			ref["doc_aggs"] = docAggs

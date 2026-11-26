@@ -60,7 +60,7 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer engine.Close()
+	t.Cleanup(func() { _ = engine.Close() })
 	testStorageRoundTrip(t, engine)
 	t.Run("report limits and authorized rows", func(t *testing.T) {
 		ctx := t.Context()
@@ -69,7 +69,7 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 			t.Fatalf("default outer limit: %d, %v", len(rows), err)
 		}
 		table := "ragflow_" + strconv.FormatInt(time.Now().UnixNano(), 10)
-		defer engine.DropChunkStore(ctx, table, "")
+		cleanupTestStore(t, func(ctx context.Context) error { return engine.DropChunkStore(ctx, table, "") })
 		for _, kb := range []string{"east", "west"} {
 			if _, err := engine.InsertChunks(ctx, []map[string]any{{"id": "row"}}, table, kb, ""); err != nil {
 				t.Fatal(err)
@@ -89,7 +89,7 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		prefix := "og_order_" + strconv.FormatInt(time.Now().UnixNano(), 10)
 		tables := []string{prefix + "_a", prefix + "_b"}
 		for i, table := range tables {
-			defer engine.DropChunkStore(ctx, table, "")
+			cleanupTestStore(t, func(ctx context.Context) error { return engine.DropChunkStore(ctx, table, "") })
 			row := map[string]any{"id": strconv.Itoa(i), "doc_id": []string{"z", "a"}[i], "name": "dynamic"}
 			if i == 1 {
 				row["page_num_int"] = []int{2}
@@ -117,11 +117,54 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 				t.Fatal("accepted sort field missing from every table")
 			}
 		}
+		for i, names := range [][]string{{"ä", "z", "2"}, {"ö", "10"}} {
+			for _, name := range names {
+				if _, err := engine.InsertChunks(ctx, []map[string]any{{"id": name, "name": name}}, tables[i], "collation", ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for offset, want := range []string{"10", "2", "z", "ä", "ö"} {
+			page, err := engine.Search(ctx, &types.SearchRequest{IndexNames: tables, KbIDs: []string{"collation"}, OrderBy: new(types.OrderByExpr).Asc("name"), Offset: offset, Limit: 1})
+			if err != nil || len(page.Chunks) != 1 || page.Chunks[0]["id"] != want {
+				t.Fatalf("collated page %d: %v, %v; want %s", offset, page, err, want)
+			}
+		}
+	})
+	t.Run("filter page under concurrent updates", func(t *testing.T) {
+		ctx := t.Context()
+		table := "og_snapshot_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		cleanupTestStore(t, func(ctx context.Context) error { return engine.DropChunkStore(ctx, table, "") })
+		if _, err := engine.InsertChunks(ctx, []map[string]any{{"id": "only", "available_int": 1}}, table, "kb", ""); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			for range 80 {
+				if _, err := engine.db.ExecContext(ctx, "UPDATE "+quoteIdent(table)+" SET available_int=1-available_int"); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}()
+		defer func() {
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+		req := &types.SearchRequest{IndexNames: []string{table}, KbIDs: []string{"kb"}, Filter: map[string]any{"available_int": 1}, Limit: 1}
+		for range 30 {
+			page, err := engine.Search(ctx, req)
+			if err != nil || page.Total != int64(len(page.Chunks)) {
+				t.Fatalf("inconsistent first page: %v, %v", page, err)
+			}
+		}
 	})
 	t.Run("skill identifiers and vector columns", func(t *testing.T) {
 		ctx := t.Context()
 		table := "skill_" + strconv.FormatInt(time.Now().UnixNano(), 10)
-		defer engine.DropChunkStore(ctx, table, "")
+		cleanupTestStore(t, func(ctx context.Context) error { return engine.DropChunkStore(ctx, table, "") })
 		_, err := engine.BulkIndex(ctx, table, []any{map[string]any{"skill_id": "guide/setup", "q_2_vec": []float64{1, 0}}, map[string]any{"skill_id": "guide_setup", "q_3_vec": []float64{0, 1, 0}}})
 		if err != nil {
 			t.Fatal(err)
@@ -139,7 +182,7 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 	t.Run("metadata key edits", func(t *testing.T) {
 		ctx := t.Context()
 		tenant := strconv.FormatInt(time.Now().UnixNano(), 10)
-		defer engine.DropMetadataStore(ctx, tenant)
+		cleanupTestStore(t, func(ctx context.Context) error { return engine.DropMetadataStore(ctx, tenant) })
 		_, err := engine.InsertMetadata(ctx, []map[string]any{{"id": "r", "kb_id": "kb", "meta_fields": `{"a":1,"b":2,"keep":9007199254740993}`}}, tenant)
 		if err != nil {
 			t.Fatal(err)
@@ -161,7 +204,7 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 	t.Run("calendar and literal metadata filters", func(t *testing.T) {
 		ctx := t.Context()
 		table := "og_dates_" + strconv.FormatInt(time.Now().UnixNano(), 10)
-		defer engine.DropChunkStore(ctx, table, "")
+		cleanupTestStore(t, func(ctx context.Context) error { return engine.DropChunkStore(ctx, table, "") })
 		_, err := engine.InsertChunks(ctx, []map[string]any{
 			{"id": "good", "metadata": map[string]any{"day": "2024-02-29", "name": "a%_z"}},
 			{"id": "invalid", "metadata": map[string]any{"day": "2025-02-29", "name": "abc"}},
@@ -179,7 +222,7 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 	t.Run("dataset isolation and paging", func(t *testing.T) {
 		ctx := t.Context()
 		table := "og_scope_" + strconv.FormatInt(time.Now().UnixNano(), 10)
-		defer engine.DropChunkStore(ctx, table, "")
+		cleanupTestStore(t, func(ctx context.Context) error { return engine.DropChunkStore(ctx, table, "") })
 		rows, err := engine.RunSQL(ctx, "SELECT current_schema() AS schema", "")
 		if err != nil || len(rows) != 1 || rows[0]["schema"] != envOr("RAGFLOW_TEST_OPENGAUSS_SCHEMA", "public") {
 			t.Fatalf("schema: %v %v", rows, err)
@@ -267,7 +310,7 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 	t.Run("text fields, replacement and candidate windows", func(t *testing.T) {
 		ctx := t.Context()
 		table := "og_candidates_" + strconv.FormatInt(time.Now().UnixNano(), 10)
-		defer engine.DropChunkStore(ctx, table, "")
+		cleanupTestStore(t, func(ctx context.Context) error { return engine.DropChunkStore(ctx, table, "") })
 		insert := func(docs ...map[string]interface{}) {
 			t.Helper()
 			if _, err := engine.InsertChunks(ctx, docs, table, "kb", ""); err != nil {
@@ -316,8 +359,13 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		search(1, "title")
 		req.MatchExprs = []interface{}{text}
 		search(1, "title")
+		fusion.TopN = 3
+		fusion.FusionParams = map[string]any{"weights": "1,0"}
+		req.MatchExprs = []any{text, dense, fusion}
+		search(1, "title")
 		req.Offset = 1
 		search(1)
+		fusion.TopN, fusion.FusionParams = 1, nil
 		req.Offset = 0
 		body["q_2_vec"] = []float64{1, 0}
 		body["pagerank_fea"] = 2
@@ -393,11 +441,27 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		search(1, "first")
 		req.Offset = 1
 		search(1)
+		for _, kb := range []string{"z", "a"} {
+			if _, err := engine.InsertChunks(ctx, []map[string]any{
+				{"id": "z", "q_2_vec": []float64{1, 0}}, {"id": "a", "q_2_vec": []float64{1, 0}},
+			}, table, kb, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req.KbIDs, req.Filter, req.SelectFields = []string{"z", "a"}, nil, []string{"id", "kb_id"}
+		req.Offset = 0
+		for _, matches := range [][]any{{dense}, {text, dense, fusion}} {
+			req.MatchExprs = matches
+			page, err := engine.Search(ctx, req)
+			if err != nil || page.Total != 1 || len(page.Chunks) != 1 || page.Chunks[0]["id"] != "a" || page.Chunks[0]["kb_id"] != "a" {
+				t.Fatalf("tied candidate cutoff: %v, %v", page, err)
+			}
+		}
 	})
 	t.Run("keyword boundaries", func(t *testing.T) {
 		ctx := t.Context()
 		table := "og_keywords_" + strconv.FormatInt(time.Now().UnixNano(), 10)
-		defer engine.DropChunkStore(ctx, table, "")
+		cleanupTestStore(t, func(ctx context.Context) error { return engine.DropChunkStore(ctx, table, "") })
 		values := map[string][]string{
 			"left": {"C#", "Go"}, "right": {"C", "#Go"}, "plain": {"C", "Go"},
 			"long":    {strings.Repeat("#", 254)},
@@ -456,6 +520,17 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 	})
 }
 
+func cleanupTestStore(t *testing.T, drop func(context.Context) error) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := drop(ctx); err != nil {
+			t.Errorf("drop test store: %v", err)
+		}
+	})
+}
+
 func testStorageRoundTrip(t *testing.T, engine *Engine) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
@@ -467,7 +542,7 @@ func testStorageRoundTrip(t *testing.T, engine *Engine) {
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
 	table := "og_it_" + suffix
 	dataset := "kb-" + suffix
-	defer engine.DropChunkStore(ctx, table, "")
+	cleanupTestStore(t, func(ctx context.Context) error { return engine.DropChunkStore(ctx, table, "") })
 
 	// --- Chunk store: DDL, dynamic columns, storage-format round trip ---
 	if err := engine.CreateChunkStore(ctx, table, dataset, 3, "naive", ""); err != nil {
@@ -600,7 +675,7 @@ func testStorageRoundTrip(t *testing.T, engine *Engine) {
 	// --- Memory store: tsquery fulltext + fusion ---
 	memoryTable := "memory_og_it_" + suffix
 	memoryID := "mem-" + suffix
-	defer engine.DropChunkStore(ctx, memoryTable, "")
+	cleanupTestStore(t, func(ctx context.Context) error { return engine.DropChunkStore(ctx, memoryTable, "") })
 	if err := engine.CreateChunkStore(ctx, memoryTable, memoryID, 0, "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -654,7 +729,7 @@ func testStorageRoundTrip(t *testing.T, engine *Engine) {
 
 	// --- Metadata store CRUD ---
 	tenant := "it" + suffix
-	defer engine.DropMetadataStore(ctx, tenant)
+	cleanupTestStore(t, func(ctx context.Context) error { return engine.DropMetadataStore(ctx, tenant) })
 	if err := engine.CreateMetadataStore(ctx, tenant); err != nil {
 		t.Fatal(err)
 	}

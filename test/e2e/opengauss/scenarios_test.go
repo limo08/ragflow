@@ -123,18 +123,20 @@ func (s suite) chunks(t *testing.T) {
 		t.Fatalf("post-delete search: %.500v", hits)
 	}
 	t.Run("delete_dataset_preserves_sibling", func(t *testing.T) {
-		var kb, chunk string
-		// The child owns the temporary dataset. Its cleanup calls the public DELETE endpoint.
-		if !t.Run("temporary_dataset", func(t *testing.T) {
-			kb = s.dataset(t, "-temporary")
-			doc := s.upload(t, kb, "temporary.txt", "Temporary orbital guide")
-			chunk = s.addChunk(t, "/datasets/"+kb+"/documents/"+doc+"/chunks", "Orbital navigation uses a quartz lens.")
-			if s.chunkCount(t, kb, chunk) != 1 {
-				t.Fatal("temporary chunk missing before dataset deletion")
+		kb := s.createDataset(t, "-temporary")
+		deleted := false
+		t.Cleanup(func() {
+			if !deleted {
+				s.call(t, "DELETE", "/datasets", object{"ids": []string{kb}})
 			}
-		}) {
-			return
+		})
+		doc := s.upload(t, kb, "temporary.txt", "Temporary orbital guide")
+		chunk := s.addChunk(t, "/datasets/"+kb+"/documents/"+doc+"/chunks", "Orbital navigation uses a quartz lens.")
+		if s.chunkCount(t, kb, chunk) != 1 {
+			t.Fatal("temporary chunk missing before dataset deletion")
 		}
+		s.call(t, "DELETE", "/datasets", object{"ids": []string{kb}})
+		deleted = true
 		waitFor(t, "dataset index deletion", func() (bool, string) {
 			n := s.chunkCount(t, kb, chunk)
 			return n == 0, fmt.Sprint(n)
@@ -216,7 +218,11 @@ func (s suite) skills(t *testing.T) {
 	})
 	t.Run("delete_exact_skill_id", func(t *testing.T) {
 		const sibling = "guide_setup"
-		post["skills"] = []object{{"id": sibling, "name": "Orbital navigation checklist", "version": "3.0"}}
+		s.call(t, "POST", "/skills/config", object{"space_id": space, "embd_id": s.model, "vector_similarity_weight": 0, "similarity_threshold": 0, "top_k": 10})
+		post["skills"] = []object{
+			{"id": id, "name": "Orbital navigation", "version": "2.0"},
+			{"id": sibling, "name": "Orbital navigation checklist", "version": "3.0"},
+		}
 		s.call(t, "POST", "/skills/index", post)
 		result := func() map[string]string {
 			t.Helper()
