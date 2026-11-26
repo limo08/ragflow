@@ -122,6 +122,27 @@ func (s suite) chunks(t *testing.T) {
 	if len(hits) != 1 || !hasHit(hits, idB, b) {
 		t.Fatalf("post-delete search: %.500v", hits)
 	}
+	t.Run("delete_dataset_preserves_sibling", func(t *testing.T) {
+		var kb, chunk string
+		// The child owns the temporary dataset. Its cleanup calls the public DELETE endpoint.
+		if !t.Run("temporary_dataset", func(t *testing.T) {
+			kb = s.dataset(t, "-temporary")
+			doc := s.upload(t, kb, "temporary.txt", "Temporary orbital guide")
+			chunk = s.addChunk(t, "/datasets/"+kb+"/documents/"+doc+"/chunks", "Orbital navigation uses a quartz lens.")
+			if s.chunkCount(t, kb, chunk) != 1 {
+				t.Fatal("temporary chunk missing before dataset deletion")
+			}
+		}) {
+			return
+		}
+		waitFor(t, "dataset index deletion", func() (bool, string) {
+			n := s.chunkCount(t, kb, chunk)
+			return n == 0, fmt.Sprint(n)
+		})
+		if s.chunkCount(t, b, idB) != 1 || !hasHit(s.search(t, []string{b}, "orbital navigation", 0.5, nil), idB, b) {
+			t.Fatal("sibling dataset lost its searchable chunk")
+		}
+	})
 }
 
 func (s suite) ingest(t *testing.T) {
@@ -156,7 +177,7 @@ func (s suite) ingest(t *testing.T) {
 func (s suite) skills(t *testing.T) {
 	space := field(t, s.call(t, "POST", "/skills/spaces", object{"name": s.prefix + "-skills", "embd_id": s.model}), "id")
 	t.Cleanup(func() { s.call(t, "DELETE", "/skills/spaces/"+space, nil) })
-	id := s.prefix + "-skill"
+	id := "guide/setup"
 	post := object{"space_id": space, "embd_id": s.model, "skills": []object{{"id": id, "name": "Orbital navigation", "description": "Locate the sapphire beacon", "content": "Orbital navigation guide", "tags": []string{"orbital"}, "version": "1.2"}}}
 	s.call(t, "POST", "/skills/index", post)
 	search := func(t *testing.T) json.RawMessage {
@@ -193,10 +214,39 @@ func (s suite) skills(t *testing.T) {
 			t.Fatalf("version replacement: %+v", result)
 		}
 	})
-	s.call(t, "DELETE", "/skills/index?space_id="+space+"&skill_id="+url.QueryEscape(id), nil)
-	if r := decode[struct{ Skills []object }](t, search(t)); len(r.Skills) != 0 {
-		t.Fatalf("deleted skill still searchable: %+v", r.Skills)
-	}
+	t.Run("delete_exact_skill_id", func(t *testing.T) {
+		const sibling = "guide_setup"
+		post["skills"] = []object{{"id": sibling, "name": "Orbital navigation checklist", "version": "3.0"}}
+		s.call(t, "POST", "/skills/index", post)
+		result := func() map[string]string {
+			t.Helper()
+			rows := decode[struct {
+				Skills []struct {
+					ID      string `json:"skill_id"`
+					Version string
+				}
+			}](t, search(t)).Skills
+			versions := make(map[string]string, len(rows))
+			for _, row := range rows {
+				if _, exists := versions[row.ID]; exists {
+					t.Fatalf("duplicate search result for skill %q", row.ID)
+				}
+				versions[row.ID] = row.Version
+			}
+			return versions
+		}
+		if got := result(); len(got) != 2 || got[id] != "2.0" || got[sibling] != "3.0" {
+			t.Fatalf("skills before deletion: %v", got)
+		}
+		s.call(t, "DELETE", "/skills/index?space_id="+space+"&skill_id="+url.QueryEscape(id), nil)
+		if got := result(); len(got) != 1 || got[sibling] != "3.0" {
+			t.Fatalf("skills after deletion: %v", got)
+		}
+		s.call(t, "DELETE", "/skills/index?space_id="+space+"&skill_id="+url.QueryEscape(sibling), nil)
+		if got := result(); len(got) != 0 {
+			t.Fatalf("deleted skill still searchable: %v", got)
+		}
+	})
 }
 
 func (s suite) memory(t *testing.T) {

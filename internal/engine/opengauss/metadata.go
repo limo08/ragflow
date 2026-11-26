@@ -269,7 +269,7 @@ func (e *Engine) SearchMetadata(ctx context.Context, req *types.SearchMetadataRe
 	if total == 0 {
 		return &types.SearchMetadataResult{MetadataRecords: []map[string]interface{}{}, Total: total}, nil
 	}
-	orderSQL, err := buildOrderBy(req.OrderBy, "metadata", columns)
+	orderSQL, err := buildOrderBy(req.OrderBy, "metadata", columns, nil)
 	if err != nil {
 		return nil, err
 	}

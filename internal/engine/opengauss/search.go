@@ -104,6 +104,7 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 		hidden []string
 	}
 	var projectedGroups []projectionGroup
+	var mergedOrderFields map[string]bool
 	result := &types.SearchResult{Chunks: []map[string]interface{}{}}
 	for _, name := range tableNames {
 		tableName := physicalTableName(name)
@@ -143,7 +144,17 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 		} else if kind == "chunk" && len(req.KbIDs) > 0 {
 			condition["kb_id"] = req.KbIDs
 		}
-		chunks, total, err := e.searchTable(ctx, tableName, kind, columns, output, condition, req, tableOffset, tableLimit, plan)
+		var orderSQL string
+		if !scored {
+			if mergeTables && req.OrderBy != nil && mergedOrderFields == nil {
+				mergedOrderFields = make(map[string]bool)
+			}
+			orderSQL, err = buildOrderBy(req.OrderBy, kind, columns, mergedOrderFields)
+			if err != nil {
+				return nil, err
+			}
+		}
+		chunks, total, err := e.searchTable(ctx, tableName, kind, columns, output, condition, orderSQL, tableOffset, tableLimit, plan)
 		if err != nil {
 			return nil, err
 		}
@@ -159,6 +170,13 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 			projectedGroups = append(projectedGroups, projectionGroup{decoded, hidden})
 		}
 		result.Total += total
+	}
+	if mergedOrderFields != nil {
+		for _, order := range req.OrderBy.Fields {
+			if !mergedOrderFields[order.Field] {
+				return nil, fmt.Errorf("opengauss: unknown order field: %s", order.Field)
+			}
+		}
 	}
 	if result.Total == 0 {
 		result.Total = int64(len(result.Chunks))
@@ -193,7 +211,7 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 // searchTable runs one table's query. offset/limit form the per-table SQL
 // window: req's page in single-table mode, the whole candidate range in merge
 // mode, where mergeSearchChunks applies the page window after merging.
-func (e *Engine) searchTable(ctx context.Context, tableName, kind string, columns map[string]columnMeta, output []string, condition map[string]interface{}, req *types.SearchRequest, offset, limit int, plan searchPlan) ([]map[string]interface{}, int64, error) {
+func (e *Engine) searchTable(ctx context.Context, tableName, kind string, columns map[string]columnMeta, output []string, condition map[string]interface{}, orderSQL string, offset, limit int, plan searchPlan) ([]map[string]interface{}, int64, error) {
 	filterSQL, filterArgs, err := e.buildFilter(condition, kind, columns)
 	if err != nil {
 		return nil, 0, err
@@ -215,7 +233,7 @@ func (e *Engine) searchTable(ctx context.Context, tableName, kind string, column
 	case plan.text != nil:
 		return e.searchFullText(ctx, tableName, kind, output, filterSQL, filterArgs, offset, limit, plan)
 	default:
-		return e.searchFilterOnly(ctx, tableName, kind, output, filterSQL, filterArgs, req, offset, limit)
+		return e.searchFilterOnly(ctx, tableName, kind, output, filterSQL, filterArgs, orderSQL, offset, limit)
 	}
 }
 
@@ -323,31 +341,28 @@ func (e *Engine) searchVector(ctx context.Context, tableName, kind string, outpu
 		return nil, 0, err
 	}
 	args := &sqlArgs{}
-	window := offset + limit
-	cte, err := e.vectorCTE(tableName, output, filterSQL, filterArgs, dense, common.PositiveOr(dense.TopN, window), denseSimilarity(dense), vector, args)
+	cte, err := e.vectorCTE(tableName, output, filterSQL, filterArgs, dense, dense.TopN, denseSimilarity(dense), vector, args)
 	if err != nil {
 		return nil, 0, err
 	}
-	scan := fmt.Sprintf("SELECT * FROM (%s) AS candidates ORDER BY _score DESC", cte)
-	return e.dataVecPage(ctx, kind, scan, args.values, offset, limit, plan.topN(), false)
+	return e.dataVecPage(ctx, kind, cte, args.values, offset, limit, plan.topN(), false)
 }
 
-// vectorCTE builds the pure KNN scan. The distance expression never enters an
-// inner WHERE and the inner ORDER BY is the bare column: either would make the
-// planner fall back to a sequential scan and bypass the HNSW index.
-// The similarity threshold is applied outside the KNN scan.
+// A positive candidate cap uses the distance operator directly for HNSW.
+// With no cap, every eligible row participates in the final ranking.
 func (e *Engine) vectorCTE(tableName string, output []string, filterSQL string, filterArgs []interface{}, dense *types.MatchDenseExpr, topn int, threshold float64, vector string, args *sqlArgs) (string, error) {
 	if err := validateVectorExpr(dense); err != nil {
 		return "", err
 	}
 	filterPart := args.embedFilter(filterSQL, filterArgs)
 	first := args.add(vector)
-	second := args.add(vector)
 	column := quoteIdent(dense.VectorColumnName)
 	filterPart = "(" + filterPart + ") AND " + column + " IS NOT NULL"
 	scoreExpr := fmt.Sprintf("(1 - (%s <=> $%d))", column, first)
-	inner := fmt.Sprintf("SELECT %s, %s AS _score FROM %s WHERE %s ORDER BY %s <=> $%d LIMIT %d",
-		selectFieldsSQL(output), scoreExpr, quoteIdent(tableName), filterPart, column, second, topn)
+	inner := fmt.Sprintf("SELECT %s, %s AS _score FROM %s WHERE %s", selectFieldsSQL(output), scoreExpr, quoteIdent(tableName), filterPart)
+	if topn > 0 {
+		inner += fmt.Sprintf(" ORDER BY %s <=> $%d LIMIT %d", column, args.add(vector), topn)
+	}
 	thresholdPlaceholder := args.add(threshold)
 	return fmt.Sprintf("SELECT * FROM (%s) AS knn WHERE _score >= $%d", inner, thresholdPlaceholder), nil
 }
@@ -368,14 +383,15 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 	}
 	output = expandOutputIfStar(output, columns)
 	args := &sqlArgs{}
-	window := common.PositiveOr(plan.topN(), offset+limit)
-	textLimit := common.PositiveOr(plan.text.TopN, window)
-	denseLimit := common.PositiveOr(plan.dense.TopN, window)
+	textLimit := common.PositiveOr(plan.text.TopN, plan.topN())
+	denseLimit := common.PositiveOr(plan.dense.TopN, plan.topN())
 	fulltextSQL, err := e.bm25Scan(ctx, tableName, kind, output, filterSQL, filterArgs, plan.text, args)
 	if err != nil {
 		return nil, 0, err
 	}
-	fulltextSQL += fmt.Sprintf(" LIMIT %d", textLimit)
+	if textLimit > 0 {
+		fulltextSQL += fmt.Sprintf(" LIMIT %d", textLimit)
+	}
 	threshold := denseSimilarity(plan.dense)
 	candidateThreshold := threshold
 	if kind != "chunk" {
@@ -419,7 +435,7 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 
 // searchFilterOnly serves requests with no text or vector expression: one
 // COUNT for the total plus one filtered, ordered select for the page.
-func (e *Engine) searchFilterOnly(ctx context.Context, tableName, kind string, output []string, filterSQL string, filterArgs []interface{}, req *types.SearchRequest, offset, limit int) ([]map[string]interface{}, int64, error) {
+func (e *Engine) searchFilterOnly(ctx context.Context, tableName, kind string, output []string, filterSQL string, filterArgs []interface{}, orderSQL string, offset, limit int) ([]map[string]interface{}, int64, error) {
 	identifier := quoteIdent(identifierColumn(kind))
 	var count int64
 	if err := e.db.QueryRowContext(ctx,
@@ -430,14 +446,6 @@ func (e *Engine) searchFilterOnly(ctx context.Context, tableName, kind string, o
 	if count == 0 {
 		return []map[string]interface{}{}, 0, nil
 	}
-	columns, err := e.listTableColumns(ctx, tableName)
-	if err != nil {
-		return nil, 0, err
-	}
-	orderSQL, err := buildOrderBy(req.OrderBy, kind, columns)
-	if err != nil {
-		return nil, 0, err
-	}
 	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s%s LIMIT %d OFFSET %d",
 		selectFieldsSQL(output), quoteIdent(tableName), filterSQL, orderSQL, limit, offset)
 	rows, err := e.queryRows(ctx, query, filterArgs...)
@@ -447,20 +455,33 @@ func (e *Engine) searchFilterOnly(ctx context.Context, tableName, kind string, o
 	return rows, count, nil
 }
 
-// buildOrderBy renders the ORDER BY clause, mapping memory field names to
-// columns and rejecting sort fields the table does not carry.
-func buildOrderBy(orderBy *types.OrderByExpr, kind string, columns map[string]columnMeta) (string, error) {
-	if orderBy == nil || len(orderBy.Fields) == 0 {
-		return "", nil
+// A missing sort column is NULL throughout that table. For a merge, record the
+// fields seen across tables so the caller can still reject unknown sort fields.
+func buildOrderBy(orderBy *types.OrderByExpr, kind string, columns map[string]columnMeta, mergedFields map[string]bool) (string, error) {
+	keys := []string{identifierColumn(kind)}
+	if kind == "chunk" {
+		keys = append(keys, "kb_id")
 	}
-	parts := make([]string, 0, len(orderBy.Fields))
+	if orderBy == nil {
+		orderBy = &types.OrderByExpr{}
+	}
+	parts := make([]string, 0, len(orderBy.Fields)+len(keys))
 	for _, order := range orderBy.Fields {
 		column := order.Field
 		if kind == "memory" {
 			column = mapMemoryField(column)
 		}
 		if _, exists := columns[column]; !exists {
+			if mergedFields != nil {
+				continue
+			}
 			return "", fmt.Errorf("opengauss: unknown order field: %s", order.Field)
+		}
+		if mergedFields != nil {
+			mergedFields[order.Field] = true
+		}
+		if i := slices.Index(keys, column); i >= 0 {
+			keys = slices.Delete(keys, i, i+1)
 		}
 		expression := quoteIdent(column)
 		if integerArrayColumns[column] {
@@ -471,6 +492,9 @@ func buildOrderBy(orderBy *types.OrderByExpr, kind string, columns map[string]co
 			direction = "DESC NULLS FIRST"
 		}
 		parts = append(parts, expression+" "+direction)
+	}
+	for _, key := range keys {
+		parts = append(parts, quoteIdent(key))
 	}
 	return " ORDER BY " + strings.Join(parts, ", "), nil
 }

@@ -20,6 +20,7 @@ package opengauss
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"reflect"
 	"slices"
@@ -74,12 +75,12 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		query, ok := ScopeChatSQL("select count(*) as n from "+table, map[string][]string{table: {"east"}})
+		query, ok := ScopeChatSQL("select kb_id, count(*) as n from "+table+" group by kb_id", map[string][]string{table: {"east"}})
 		if !ok {
 			t.Fatal("authorized report rejected")
 		}
 		rows, err = engine.RunSQL(ctx, query, "")
-		if err != nil || len(rows) != 1 || rows[0]["n"] != int64(1) {
+		if err != nil || len(rows) != 1 || rows[0]["kb_id"] != "east" || rows[0]["n"] != int64(1) {
 			t.Fatalf("authorized count: %v, %v", rows, err)
 		}
 	})
@@ -92,6 +93,7 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 			row := map[string]any{"id": strconv.Itoa(i), "doc_id": []string{"z", "a"}[i], "name": "dynamic"}
 			if i == 1 {
 				row["page_num_int"] = []int{2}
+				row["edition"] = "revised"
 			}
 			if _, err := engine.InsertChunks(ctx, []map[string]any{row}, table, "kb", ""); err != nil {
 				t.Fatal(err)
@@ -102,10 +104,17 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 			id    string
 		}{
 			{new(types.OrderByExpr).Asc("doc_id"), "1"}, {new(types.OrderByExpr).Asc("page_num_int"), "1"}, {new(types.OrderByExpr).Desc("page_num_int"), "0"},
+			{new(types.OrderByExpr).Asc("edition"), "1"}, {new(types.OrderByExpr).Desc("edition"), "0"},
 		} {
 			res, err := engine.Search(ctx, &types.SearchRequest{IndexNames: tables, KbIDs: []string{"kb"}, OrderBy: tc.order, Limit: 1})
 			if err != nil || len(res.Chunks) != 1 || len(res.Chunks[0]) != 1 || res.Chunks[0]["id"] != tc.id {
 				t.Fatalf("ordered page: %v, %v", res, err)
+			}
+		}
+		for _, names := range [][]string{tables[:1], tables} {
+			_, err := engine.Search(ctx, &types.SearchRequest{IndexNames: names, OrderBy: new(types.OrderByExpr).Asc("not_a_column")})
+			if err == nil {
+				t.Fatal("accepted sort field missing from every table")
 			}
 		}
 	})
@@ -123,6 +132,9 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		if row, err := engine.GetChunk(ctx, table, "guide/setup", nil); err != nil || row == nil {
 			t.Fatalf("exact skill deletion lost sibling: %v", err)
 		}
+		if row, err := engine.GetChunk(ctx, table, "guide_setup", nil); err != nil || row != nil {
+			t.Fatalf("deleted skill lookup: %v, %v", row, err)
+		}
 	})
 	t.Run("metadata key edits", func(t *testing.T) {
 		ctx := t.Context()
@@ -138,7 +150,7 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		}
 		for range 2 {
 			if err := <-done; err != nil {
-				t.Fatal(err)
+				t.Error(err)
 			}
 		}
 		var raw string
@@ -172,13 +184,28 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		if err != nil || len(rows) != 1 || rows[0]["schema"] != envOr("RAGFLOW_TEST_OPENGAUSS_SCHEMA", "public") {
 			t.Fatalf("schema: %v %v", rows, err)
 		}
-		for _, kb := range []string{"a", "b"} {
+		for _, kb := range []string{"b", "a"} {
 			rows := []map[string]interface{}{
 				{"id": "same", "doc_id": "doc", "content_ltks": "common token", "q_2_vec": []float64{1, 0}, "source_id": []string{"source"}},
 				{"id": "second", "doc_id": "doc", "content_ltks": "common token", "q_2_vec": []float64{0, 1}},
 			}
 			if _, err := engine.InsertChunks(ctx, rows, table, kb, ""); err != nil {
 				t.Fatal(err)
+			}
+		}
+		// All four rows have the same doc_id and NULL page_num_int; IDs repeat across datasets.
+		for _, order := range []*types.OrderByExpr{nil, new(types.OrderByExpr).Desc("page_num_int").Asc("doc_id")} {
+			req := &types.SearchRequest{IndexNames: []string{table}, SelectFields: []string{"id", "kb_id"}, OrderBy: order, Limit: 1}
+			for offset, want := range []string{"same/a", "same/b", "second/a", "second/b"} {
+				req.Offset = offset
+				page, err := engine.Search(ctx, req)
+				if err != nil || page.Total != 4 || len(page.Chunks) != 1 {
+					t.Fatalf("filter page %d: %v, %v", offset, page, err)
+				}
+				row := page.Chunks[0]
+				if got := fmt.Sprintf("%s/%s", row["id"], row["kb_id"]); got != want {
+					t.Fatalf("filter page %d: got %s, want %s", offset, got, want)
+				}
 			}
 		}
 		if _, err := engine.InsertChunks(ctx, []map[string]interface{}{{"id": "same", "doc_id": "doc", "content_ltks": "changed", "q_3_vec": []float64{1, 0, 0}}}, table, "a", ""); err != nil {
@@ -335,7 +362,12 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		}
 
 		fusion.FusionParams = map[string]any{"weights": "0,1"}
-		fusion.TopN, req.Offset = 1, 1
+		// A text-only candidate with this pagerank would beat the dense hit if admitted.
+		title["pagerank_fea"] = 3
+		insert(title)
+		fusion.TopN, req.Offset = 1, 0
+		search(1, "neighbor")
+		req.Offset = 1
 		search(1)
 		fusion.FusionParams = map[string]any{"weights": "0.001,1"}
 		req.MatchExprs = []any{dense}
@@ -345,13 +377,21 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		dense.TopN = 1
 		search(1)
 
-		// Both legs agree on the first hit. The second page must still reach the next hit.
+		// Both legs prefer "first", but the final rank puts "next" first.
 		insert(map[string]any{"id": "first", "doc_id": "paging", "q_2_vec": []float64{1, 0}, "title_tks": "quartz"})
-		insert(map[string]any{"id": "next", "doc_id": "paging", "q_2_vec": []float64{0.5, 0.866}, "content_ltks": "quartz"})
-		req.MatchExprs, req.Filter = []any{text, dense, fusion}, map[string]any{"doc_id": "paging"}
+		insert(map[string]any{"id": "next", "doc_id": "paging", "q_2_vec": []float64{0.5, 0.866}, "content_ltks": "quartz", "pagerank_fea": 2})
+		req.Filter = map[string]any{"doc_id": "paging"}
 		text.TopN, dense.TopN, fusion.TopN = 0, 0, 0
-		search(2, "next")
+		for _, matches := range [][]any{{dense}, {text, dense, fusion}} {
+			req.MatchExprs, req.Offset = matches, 0
+			search(2, "next")
+			req.Offset = 1
+			search(2, "first")
+		}
 		text.TopN, dense.TopN = 1, 1
+		req.Offset = 0
+		search(1, "first")
+		req.Offset = 1
 		search(1)
 	})
 	t.Run("keyword boundaries", func(t *testing.T) {
@@ -607,9 +647,9 @@ func testStorageRoundTrip(t *testing.T, engine *Engine) {
 	if err := engine.UpdateChunks(ctx, map[string]any{"id": memoryID + "_1"}, map[string]any{"remove": "content"}, memoryTable, memoryID); err != nil {
 		t.Fatal(err)
 	}
-	var stale int
-	if err := engine.db.QueryRowContext(ctx, "SELECT count(*) FROM "+quoteIdent(memoryTable)+" WHERE length(tokenized_content_ltks)>0").Scan(&stale); err != nil || stale != 0 {
-		t.Fatalf("reset tokens: %d, %v", stale, err)
+	var contentLen, tokensLen int
+	if err := engine.db.QueryRowContext(ctx, "SELECT coalesce(length(content_ltks),0), coalesce(length(tokenized_content_ltks),0) FROM "+quoteIdent(memoryTable)+" WHERE id=$1 AND memory_id=$2", memoryID+"_1", memoryID).Scan(&contentLen, &tokensLen); err != nil || contentLen != 0 || tokensLen != 0 {
+		t.Fatalf("reset memory row: content length %d, token length %d, error %v", contentLen, tokensLen, err)
 	}
 
 	// --- Metadata store CRUD ---
