@@ -29,10 +29,7 @@ import (
 	"ragflow/internal/engine/types"
 )
 
-// InsertChunks writes chunks or memory messages with the Python connector's
-// delete-then-insert upsert: legacy tables carry no PRIMARY KEY, so ON
-// CONFLICT is not an option. The delete and the grouped inserts share one
-// transaction, keeping a failed batch from leaving half-replaced rows.
+// InsertChunks writes a batch of chunks or memory messages atomically.
 func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface{}, baseName, datasetID, language string) ([]string, error) {
 	if len(chunks) == 0 {
 		return []string{}, nil
@@ -62,7 +59,7 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 		if err != nil {
 			return nil, err
 		}
-		if !tablePresent && vectorSize == 0 {
+		if !tablePresent && vectorSize == 0 && !e.isOpenGauss() {
 			return nil, fmt.Errorf("cannot infer vector size from documents")
 		}
 		if err := e.CreateChunkStore(ctx, baseName, datasetID, vectorSize, "", ""); err != nil {
@@ -98,6 +95,15 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 		if err != nil {
 			return nil, err
 		}
+		if e.isOpenGauss() && kind == "chunk" {
+			if err := validateKeywordLists(chunk); err != nil {
+				return nil, err
+			}
+			kb := stringValue(document["kb_id"])
+			if kb == "" || (datasetID != "" && kb != datasetID) || stringValue(document["id"]) == "" {
+				return nil, fmt.Errorf("opengauss chunk requires id and matching kb_id")
+			}
+		}
 		for field := range document {
 			fieldNames[field] = true
 		}
@@ -106,10 +112,11 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 	if err := e.ensureDynamicColumns(ctx, baseName, slices.Sorted(maps.Keys(fieldNames))); err != nil {
 		return nil, err
 	}
-	if err := e.backfillVectorColumns(ctx, baseName, normalized); err != nil {
-		return nil, err
+	if !e.isOpenGauss() {
+		if err := e.backfillVectorColumns(ctx, baseName, normalized); err != nil {
+			return nil, err
+		}
 	}
-
 	identifier := identifierColumn(kind)
 	ids := make([]string, 0, len(normalized))
 	for _, document := range normalized {
@@ -122,7 +129,7 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 		return nil, err
 	}
 	defer tx.Rollback()
-	if len(ids) > 0 {
+	if !e.isOpenGauss() && len(ids) > 0 {
 		// Python-parity IN form ("DELETE ... WHERE id IN (...)"): plain
 		// placeholders avoid asking the server to infer an array parameter
 		// type for ANY($n).
@@ -132,10 +139,8 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 			return nil, fmt.Errorf("vastbase: delete before insert in %s: %w", baseName, err)
 		}
 	}
-	for _, group := range groupByColumnSet(normalized) {
-		if err := insertGroup(ctx, tx, baseName, group); err != nil {
-			return nil, err
-		}
+	if err := e.insertGroups(ctx, tx, baseName, kind, normalized); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -143,9 +148,7 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 	return []string{}, nil
 }
 
-// backfillVectorColumns writes the zero-vector placeholder for every
-// floatvector column the table already has but a document does not carry, the
-// Python connector's backfill contract for multi-dimension tables.
+// backfillVectorColumns fills absent Vastbase embeddings with zero vectors.
 func (e *Engine) backfillVectorColumns(ctx context.Context, tableName string, documents []map[string]interface{}) error {
 	columns, err := e.listTableColumns(ctx, tableName)
 	if err != nil || len(columns) == 0 {
@@ -157,10 +160,10 @@ func (e *Engine) backfillVectorColumns(ctx context.Context, tableName string, do
 			continue
 		}
 		dimension, _ := strconv.Atoi(match[1])
-		zero := zeroVector(dimension)
+		missing := zeroVector(dimension)
 		for _, document := range documents {
 			if _, ok := document[column]; !ok {
-				document[column] = zero
+				document[column] = missing
 			}
 		}
 	}
@@ -187,9 +190,37 @@ func groupByColumnSet(documents []map[string]interface{}) [][]map[string]interfa
 	return result
 }
 
+// insertGroups replaces each row, including fields omitted by the new document.
+func (e *Engine) insertGroups(ctx context.Context, tx *sql.Tx, table, kind string, documents []map[string]interface{}) error {
+	var onDuplicate string
+	if e.isOpenGauss() && len(documents) > 0 {
+		rows, err := queryRowsTx(ctx, tx, "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1 ORDER BY ordinal_position", table)
+		if err != nil {
+			return err
+		}
+		var sets []string
+		for _, row := range rows {
+			name := stringValue(row["column_name"])
+			if name == identifierColumn(kind) || (kind == "chunk" && name == "kb_id") {
+				continue
+			}
+			col := quoteIdent(name)
+			// VALUES uses the column default when the INSERT omits the field.
+			sets = append(sets, col+"=VALUES("+col+")")
+		}
+		onDuplicate = " ON DUPLICATE KEY UPDATE " + strings.Join(sets, ", ")
+	}
+	for _, group := range groupByColumnSet(documents) {
+		if err := insertGroup(ctx, tx, table, onDuplicate, group); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // insertGroup writes one same-shape batch of documents as a single
 // multi-row INSERT inside the caller's transaction.
-func insertGroup(ctx context.Context, tx *sql.Tx, tableName string, documents []map[string]interface{}) error {
+func insertGroup(ctx context.Context, tx *sql.Tx, tableName, onDuplicate string, documents []map[string]interface{}) error {
 	columns := sortedColumns(documents[0])
 	quoted := make([]string, len(columns))
 	for i, column := range columns {
@@ -210,7 +241,7 @@ func insertGroup(ctx context.Context, tx *sql.Tx, tableName string, documents []
 	}
 	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES %s",
 		quoteIdent(tableName), strings.Join(quoted, ", "), strings.Join(placeholders, ","))
-	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+	if _, err := tx.ExecContext(ctx, query+onDuplicate, args...); err != nil {
 		return fmt.Errorf("vastbase: insert into %s: %w", tableName, err)
 	}
 	return nil
@@ -237,12 +268,12 @@ func (e *Engine) GetChunk(ctx context.Context, baseName, chunkID string, dataset
 		return nil, err
 	}
 	condition := map[string]interface{}{identifierColumn(kind): chunkID}
-	if kind == "memory" {
+	if kind == "memory" && len(datasetIDs) > 0 {
 		condition["memory_id"] = datasetIDs
-	} else if kind == "chunk" {
+	} else if kind == "chunk" && len(datasetIDs) > 0 {
 		condition["kb_id"] = datasetIDs
 	}
-	whereSQL, args, err := buildFilter(condition, kind, columns)
+	whereSQL, args, err := e.buildFilter(condition, kind, columns)
 	if err != nil {
 		return nil, err
 	}
@@ -267,6 +298,9 @@ func (e *Engine) UpdateChunks(ctx context.Context, condition, newValue map[strin
 		return err
 	}
 	kind := tableKind(baseName, datasetID)
+	if e.isOpenGauss() && kind != "skill" && datasetID == "" {
+		return fmt.Errorf("opengauss: dataset is required for scoped updates")
+	}
 	condition = copyMap(condition)
 	if kind == "memory" {
 		condition["memory_id"] = datasetID
@@ -284,13 +318,22 @@ func (e *Engine) UpdateChunks(ctx context.Context, condition, newValue map[strin
 	if err != nil {
 		return err
 	}
-	whereSQL, args, err := buildFilter(condition, kind, columns)
+	whereSQL, args, err := e.buildFilter(condition, kind, columns)
 	if err != nil {
 		return err
 	}
 	setParts := make([]string, 0, len(newValue))
 	setArgs := make([]interface{}, 0, len(newValue))
 	removeFields := map[string]interface{}{}
+	if e.isOpenGauss() && kind == "chunk" {
+		if err := validateKeywordLists(newValue); err != nil {
+			return err
+		}
+		setParts, setArgs, err = openGaussKeywordUpdates(newValue, columns)
+		if err != nil {
+			return err
+		}
+	}
 	for _, rawKey := range slices.Sorted(maps.Keys(newValue)) {
 		key := rawKey
 		if kind == "memory" {
@@ -299,6 +342,11 @@ func (e *Engine) UpdateChunks(ctx context.Context, condition, newValue map[strin
 			key = "skill_id"
 		}
 		value := newValue[rawKey]
+		if e.isOpenGauss() && kind == "chunk" && (key == "add" || key == "remove") {
+			if _, ok := value.(map[string]interface{}); ok {
+				continue
+			}
+		}
 		switch key {
 		case "id":
 			continue
@@ -420,6 +468,9 @@ func (e *Engine) DeleteChunks(ctx context.Context, condition map[string]interfac
 		return 0, err
 	}
 	kind := tableKind(baseName, datasetID)
+	if e.isOpenGauss() && kind != "skill" && datasetID == "" {
+		return 0, fmt.Errorf("opengauss: dataset is required for scoped deletes")
+	}
 	condition = copyMap(condition)
 	if kind == "memory" {
 		condition["memory_id"] = datasetID
@@ -437,7 +488,7 @@ func (e *Engine) DeleteChunks(ctx context.Context, condition map[string]interfac
 	if err != nil {
 		return 0, err
 	}
-	whereSQL, args, err := buildFilter(condition, kind, columns)
+	whereSQL, args, err := e.buildFilter(condition, kind, columns)
 	if err != nil {
 		return 0, err
 	}

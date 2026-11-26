@@ -1,0 +1,159 @@
+//go:build integration
+
+//
+//  Copyright 2026 The InfiniFlow Authors. All Rights Reserved.
+//
+//  Licensed under the Apache License, Version 2.0 (the "License");
+//  you may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+//
+
+package service
+
+import (
+	"cmp"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"ragflow/internal/dao"
+	"ragflow/internal/engine/types"
+	"ragflow/internal/engine/vastbase"
+	"ragflow/internal/entity"
+	"ragflow/internal/server/config"
+	"ragflow/internal/service/nlp"
+	"ragflow/internal/tokenizer"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+)
+
+func openGaussTestEngine(t *testing.T) *vastbase.Engine {
+	t.Helper()
+	host := os.Getenv("RAGFLOW_TEST_OPENGAUSS_HOST")
+	if host == "" {
+		t.Skip("RAGFLOW_TEST_OPENGAUSS_HOST is not set")
+	}
+	port, err := strconv.Atoi(cmp.Or(os.Getenv("RAGFLOW_TEST_OPENGAUSS_PORT"), "5432"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := vastbase.NewOpenGaussEngine(config.OpenGaussConfig{Host: host, Port: port,
+		User: os.Getenv("RAGFLOW_TEST_OPENGAUSS_USER"), Password: os.Getenv("RAGFLOW_TEST_OPENGAUSS_PASSWORD"),
+		Database: cmp.Or(os.Getenv("RAGFLOW_TEST_OPENGAUSS_DATABASE"), "postgres"), Schema: cmp.Or(os.Getenv("RAGFLOW_TEST_OPENGAUSS_SCHEMA"), "public"),
+		SSLMode: cmp.Or(os.Getenv("RAGFLOW_TEST_OPENGAUSS_SSL_MODE"), "disable"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = engine.Close() })
+	return engine
+}
+
+func TestOpenGaussSkillSearch(t *testing.T) {
+	engine := openGaussTestEngine(t)
+	ctx := t.Context()
+	tenant := strings.Repeat("a", 32)
+	space := fmt.Sprintf("%032x", time.Now().UnixNano())
+	table := skillIndexName(engine, tenant, space)
+	if len(table) > 63 || table == skillIndexName(engine, tenant, space[:31]+"z") {
+		t.Fatalf("physical name %q", table)
+	}
+	defer engine.DropChunkStore(ctx, table, "")
+	doc := map[string]interface{}{"skill_id": "s1", "name": "quartz", "tags": "mineral", "description": "sample", "content": "unrelated", "version": "1.2", "q_2_vec": []float64{1, 0}}
+	if err := engine.IndexDocument(ctx, table, "s1", doc); err != nil {
+		t.Fatal(err)
+	}
+	svc := &SkillSearchService{}
+	hits, err := svc.keywordSearch(ctx, engine, table, "quartz", nil, 0, "", "")
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("name-only match: %v, %v", hits, err)
+	}
+	if hits[0].Name != "quartz" || hits[0].Description != "sample" || hits[0].Version != "1.2" || len(hits[0].Tags) != 1 || hits[0].Tags[0] != "mineral" {
+		t.Fatalf("display fields: %+v", hits[0])
+	}
+	dense := &types.MatchDenseExpr{VectorColumnName: "q_2_vec", EmbeddingData: []float64{1, 0}, TopN: 1}
+	r, err := engine.Search(ctx, &types.SearchRequest{IndexNames: []string{table}, MatchExprs: []interface{}{dense}})
+	if err != nil || len(r.Chunks) != 1 || r.Chunks[0]["name"] != "quartz" {
+		t.Fatalf("vector search: %v, %v", r, err)
+	}
+	r, err = engine.Search(ctx, &types.SearchRequest{IndexNames: []string{table}, MatchExprs: []interface{}{&types.MatchTextExpr{MatchingText: "quartz", Fields: []string{"name"}}, dense}})
+	if err != nil || len(r.Chunks) != 1 {
+		t.Fatalf("text and vector without explicit fusion: %v, %v", r, err)
+	}
+}
+
+func TestOpenGaussRetrievalAcrossDatasets(t *testing.T) {
+	engine := openGaussTestEngine(t)
+	ctx := t.Context()
+	if !tokenizer.IsInitialized() {
+		if err := tokenizer.Init(&tokenizer.PoolConfig{MinSize: 1, MaxSize: 2}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tokenizer.Close)
+	}
+	if err := nlp.InitQueryBuilder(""); err != nil {
+		t.Fatal(err)
+	}
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+	if err := db.AutoMigrate(&entity.Document{}); err != nil {
+		t.Fatal(err)
+	}
+	original := dao.DB
+	dao.DB = db
+	defer func() { dao.DB = original }()
+	tenant := strconv.FormatInt(time.Now().UnixNano(), 10)
+	table := "ragflow_" + tenant
+	defer engine.DropChunkStore(ctx, table, "")
+	for _, kb := range []string{"east", "west", "deleted"} {
+		doc := "doc-" + kb
+		if kb != "deleted" {
+			if err := db.Create(&entity.Document{ID: doc, KbID: kb, ParserConfig: entity.JSONMap{}}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		content := "quartz " + kb
+		_, err := engine.InsertChunks(ctx, []map[string]interface{}{{"id": "same", "doc_id": doc, "content_ltks": content, "content_with_weight": content}}, table, kb, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := nlp.NewRetrievalService(engine, &dao.DocumentDAO{})
+	threshold, highlight := 0.0, true
+	res, err := svc.Retrieval(ctx, &nlp.RetrievalRequest{TenantIDs: []string{tenant}, KbIDs: []string{"east", "west", "deleted"}, Question: "quartz", Language: "en", PageSize: 10, SimilarityThreshold: &threshold, Highlight: &highlight})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Chunks) != 2 {
+		t.Fatalf("hits: %+v", res)
+	}
+	seen := map[string]bool{}
+	for _, row := range res.Chunks {
+		kb, _ := row["kb_id"].(string)
+		snippet, _ := row["highlight"].(string)
+		if seen[kb] || (kb != "east" && kb != "west") || row["chunk_id"] != "same" || row["doc_id"] != "doc-"+kb || row["content_with_weight"] != "quartz "+kb || !strings.Contains(snippet, kb) {
+			t.Fatalf("incorrect citation: %+v", row)
+		}
+		seen[kb] = true
+	}
+}

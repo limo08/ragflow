@@ -81,7 +81,7 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 	if req == nil || len(req.IndexNames) == 0 {
 		return nil, fmt.Errorf("index names cannot be empty")
 	}
-	types.LogSearchRequest("Vastbase", req)
+	types.LogSearchRequest(e.GetType(), req)
 	plan := parseSearchPlan(req.MatchExprs)
 	if plan.fusion != nil {
 		weight := fusionVectorWeight(plan.fusion)
@@ -96,7 +96,7 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 	mergeTables := len(tableNames) > 1
 	candidateLimit := globalSearchCandidateLimit(req)
 	effectivePlan := plan
-	if mergeTables {
+	if mergeTables && !e.isOpenGauss() {
 		effectivePlan = expandSearchPlan(plan, candidateLimit)
 	}
 	hiddenSortFields := searchHiddenSortFields(req, mergeTables)
@@ -128,10 +128,16 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 		}
 		kind := tableKind(tableName, req.KbIDs...)
 		output := buildSearchOutput(req.SelectFields, kind, columns, scored, hiddenSortFields)
+		if e.isOpenGauss() && kind == "skill" && len(req.SelectFields) == 0 {
+			output = []string{"*"}
+		}
+		if e.isOpenGauss() && scored && kind == "chunk" && !slices.Contains(output, "*") && !slices.Contains(output, "kb_id") {
+			output = append(output, "kb_id")
+		}
 		if len(output) == 0 {
 			continue
 		}
-		if kind == "memory" && effectivePlan.dense != nil {
+		if !e.isOpenGauss() && kind == "memory" && effectivePlan.dense != nil {
 			// Memory fusion computes the vector score on the CTE rows, so the
 			// vector column must be selected even when not requested.
 			column := effectivePlan.dense.VectorColumnName
@@ -161,7 +167,17 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 		result.Total = int64(len(result.Chunks))
 	}
 	if mergeTables {
-		result.Chunks = mergeSearchChunks(result.Chunks, req, scored)
+		page := *req
+		if e.isOpenGauss() && plan.topN() > 0 {
+			n := plan.topN()
+			result.Total = min(result.Total, int64(n))
+			if page.Offset >= n {
+				result.Chunks = result.Chunks[:0]
+				return result, nil
+			}
+			page.Limit = min(common.PositiveOr(page.Limit, 30), n-max(page.Offset, 0))
+		}
+		result.Chunks = mergeSearchChunks(result.Chunks, &page, scored)
 		for _, chunk := range result.Chunks {
 			for _, field := range hiddenSortFields {
 				delete(chunk, field)
@@ -179,21 +195,29 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 // window: req's page in single-table mode, the whole candidate range in merge
 // mode, where mergeSearchChunks applies the page window after merging.
 func (e *Engine) searchTable(ctx context.Context, tableName, kind string, columns map[string]columnMeta, output []string, condition map[string]interface{}, req *types.SearchRequest, offset, limit int, plan searchPlan) ([]map[string]interface{}, int64, error) {
-	filterSQL, filterArgs, err := buildFilter(condition, kind, columns)
+	filterSQL, filterArgs, err := e.buildFilter(condition, kind, columns)
 	if err != nil {
 		return nil, 0, err
 	}
 
+	if e.isOpenGauss() && plan.dense != nil {
+		if err := validateVectorExpr(plan.dense); err != nil {
+			return nil, 0, err
+		}
+		if _, ok := columns[plan.dense.VectorColumnName]; !ok && plan.text == nil {
+			return nil, 0, nil
+		}
+	}
 	switch {
 	case plan.text != nil && plan.dense != nil:
-		if kind == "memory" {
+		if kind == "memory" && !e.isOpenGauss() {
 			return e.searchMemoryFusion(ctx, tableName, kind, output, filterSQL, filterArgs, offset, limit, plan)
 		}
 		return e.searchFusion(ctx, tableName, kind, output, filterSQL, filterArgs, offset, limit, plan)
 	case plan.dense != nil:
 		return e.searchVector(ctx, tableName, kind, output, filterSQL, filterArgs, offset, limit, plan.dense)
 	case plan.text != nil:
-		if kind == "memory" {
+		if kind == "memory" && !e.isOpenGauss() {
 			return e.searchMemoryFullText(ctx, tableName, kind, output, filterSQL, filterArgs, offset, limit, plan.text)
 		}
 		return e.searchFullText(ctx, tableName, kind, output, filterSQL, filterArgs, offset, limit, plan)
@@ -279,8 +303,15 @@ func expandOutputIfStar(output []string, columns map[string]columnMeta) []string
 // searchFullText runs the keyword path: a ranked full-text CTE wrapped in a
 // query that applies the SQL window over the ranking order.
 func (e *Engine) searchFullText(ctx context.Context, tableName, kind string, output []string, filterSQL string, filterArgs []interface{}, offset, limit int, plan searchPlan) ([]map[string]interface{}, int64, error) {
-	fulltextLimit := fullTextLimit(plan, limit)
 	args := &sqlArgs{}
+	if e.isOpenGauss() {
+		scan, err := e.bm25Scan(ctx, tableName, kind, output, filterSQL, filterArgs, plan.text, args)
+		if err != nil {
+			return nil, 0, err
+		}
+		return e.dataVecPage(ctx, kind, scan, args.values, offset, limit, plan.text.TopN, true)
+	}
+	fulltextLimit := fullTextLimit(plan, limit)
 	cte, err := e.fullTextCTE(ctx, tableName, kind, output, filterSQL, filterArgs, plan.text, fulltextLimit, args)
 	if err != nil {
 		return nil, 0, err
@@ -302,6 +333,13 @@ func (e *Engine) searchFullText(ctx context.Context, tableName, kind string, out
 // the GIN expression index with to_tsvector/plainto_tsquery over the server's
 // own parse of the query. Both deduplicate on the kind's row identifier.
 func (e *Engine) fullTextCTE(ctx context.Context, tableName, kind string, output []string, filterSQL string, filterArgs []interface{}, text *types.MatchTextExpr, fulltextLimit int, args *sqlArgs) (string, error) {
+	if e.isOpenGauss() {
+		q, err := e.bm25Scan(ctx, tableName, kind, output, filterSQL, filterArgs, text, args)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s LIMIT %d", q, fulltextLimit), nil
+	}
 	fields, weights := parseFullTextFields(text)
 	if len(fields) == 0 {
 		return "", fmt.Errorf("vastbase: fulltext expression carries no fields")
@@ -476,7 +514,11 @@ func (e *Engine) searchVector(ctx context.Context, tableName, kind string, outpu
 	if err != nil {
 		return nil, 0, err
 	}
-	query := fmt.Sprintf("SELECT * FROM (%s) AS candidates ORDER BY _score DESC LIMIT %d OFFSET %d", cte, limit, offset)
+	scan := fmt.Sprintf("SELECT * FROM (%s) AS candidates ORDER BY _score DESC", cte)
+	if e.isOpenGauss() {
+		return e.dataVecPage(ctx, kind, scan, args.values, offset, limit, dense.TopN, false)
+	}
+	query := fmt.Sprintf("%s LIMIT %d OFFSET %d", scan, limit, offset)
 	rows, err := e.queryRows(ctx, query, args.values...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("vastbase: vector search %s: %w", tableName, err)
@@ -497,6 +539,9 @@ func (e *Engine) vectorCTE(tableName string, output []string, filterSQL string, 
 	first := args.add(vector)
 	second := args.add(vector)
 	column := quoteIdent(dense.VectorColumnName)
+	if e.isOpenGauss() {
+		filterPart = "(" + filterPart + ") AND " + column + " IS NOT NULL"
+	}
 	scoreExpr := fmt.Sprintf("(1 - (%s %s $%d))", column, e.distanceOp(), first)
 	inner := fmt.Sprintf("SELECT %s, %s AS _score FROM %s WHERE %s ORDER BY %s %s $%d LIMIT %d",
 		selectFieldsSQL(output), scoreExpr, quoteIdent(tableName), filterPart, column, e.distanceOp(), second, topn)
@@ -524,9 +569,19 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 	if err != nil {
 		return nil, 0, err
 	}
-	vectorSQL, err := e.vectorCTE(tableName, output, filterSQL, filterArgs, plan.dense, common.PositiveOr(plan.dense.TopN, limit), denseSimilarity(plan.dense), vector, args)
-	if err != nil {
-		return nil, 0, err
+	threshold := denseSimilarity(plan.dense)
+	candidateThreshold := threshold
+	if e.isOpenGauss() {
+		candidateThreshold = -1
+	}
+	var vectorSQL string
+	if _, ok := columns[plan.dense.VectorColumnName]; !ok && e.isOpenGauss() {
+		vectorSQL = fmt.Sprintf("SELECT %s, 0::float8 AS _score FROM %s WHERE false", selectFieldsSQL(output), quoteIdent(tableName))
+	} else {
+		vectorSQL, err = e.vectorCTE(tableName, output, filterSQL, filterArgs, plan.dense, common.PositiveOr(plan.dense.TopN, limit), candidateThreshold, vector, args)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 
 	// Normalize the full-text score by this table's maximum to [0,1] before
@@ -544,8 +599,17 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 	}
 	projection = append(projection, fused+" AS _score")
 	idColumn := quoteIdent(identifierColumn(kind))
-	query := fmt.Sprintf("WITH filter_fulltext AS (%s), filter_vector AS (%s) SELECT %s FROM filter_fulltext a FULL OUTER JOIN filter_vector b ON a.%s = b.%s ORDER BY _score DESC LIMIT %d OFFSET %d",
-		fulltextSQL, vectorSQL, strings.Join(projection, ", "), idColumn, idColumn, common.MinPositive(limit, plan.fusion.TopN), offset)
+	join := fmt.Sprintf("a.%s = b.%s", idColumn, idColumn)
+	if e.isOpenGauss() && kind == "chunk" {
+		join += " AND a.kb_id = b.kb_id"
+	}
+	scan := fmt.Sprintf("WITH filter_fulltext AS (%s), filter_vector AS (%s) SELECT %s FROM filter_fulltext a FULL OUTER JOIN filter_vector b ON %s", fulltextSQL, vectorSQL, strings.Join(projection, ", "), join)
+	if e.isOpenGauss() {
+		scan = fmt.Sprintf("SELECT * FROM (%s) AS fused WHERE %s >= $%d", scan, dataVecRank(kind), args.add(threshold))
+		return e.dataVecPage(ctx, kind, scan, args.values, offset, limit, plan.topN(), true)
+	}
+	limit = common.MinPositive(limit, plan.topN())
+	query := fmt.Sprintf("%s ORDER BY _score DESC LIMIT %d OFFSET %d", scan, limit, offset)
 	rows, err := e.queryRows(ctx, query, args.values...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("vastbase: fusion search %s: %w", tableName, err)
@@ -794,6 +858,19 @@ func parseSearchPlan(expressions []interface{}) searchPlan {
 		}
 	}
 	return plan
+}
+
+func (plan searchPlan) topN() int {
+	switch {
+	case plan.fusion != nil:
+		return plan.fusion.TopN
+	case plan.dense != nil:
+		return plan.dense.TopN
+	case plan.text != nil:
+		return plan.text.TopN
+	default:
+		return 0
+	}
 }
 
 // validateVectorExpr rejects empty, non-float, or malformed vector

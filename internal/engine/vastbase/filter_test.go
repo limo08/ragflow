@@ -22,8 +22,8 @@ import (
 	"testing"
 )
 
-// testColumns builds the column metadata fixture the filter tests filter
-// against.
+var vastbaseFilter = Engine{engineType: "vastbase"}
+
 func testColumns() map[string]columnMeta {
 	columns := make(map[string]columnMeta)
 	for _, column := range chunkColumns {
@@ -37,7 +37,7 @@ func testColumns() map[string]columnMeta {
 // that placeholder numbering follows sorted field order.
 func TestBuildFilterBasicsAndPlaceholderOrdering(t *testing.T) {
 	columns := testColumns()
-	sqlText, args, err := buildFilter(map[string]interface{}{
+	sqlText, args, err := vastbaseFilter.buildFilter(map[string]interface{}{
 		"doc_id":        "doc-1",
 		"kb_id":         "kb-9",
 		"available_int": 0,
@@ -57,7 +57,7 @@ func TestBuildFilterBasicsAndPlaceholderOrdering(t *testing.T) {
 // TestBuildFilterListBecomesIN checks that a list value becomes an IN
 // predicate with one placeholder per element.
 func TestBuildFilterListBecomesIN(t *testing.T) {
-	sqlText, args, err := buildFilter(map[string]interface{}{
+	sqlText, args, err := vastbaseFilter.buildFilter(map[string]interface{}{
 		"doc_id": []interface{}{"d1", "d2", "d3"},
 	}, "chunk", testColumns())
 	if err != nil {
@@ -76,7 +76,7 @@ func TestBuildFilterListBecomesIN(t *testing.T) {
 func TestBuildFilterUnknownColumnMatchesNothing(t *testing.T) {
 	// ES dynamic mapping parity: a field the table never stored exists on no
 	// row, so the condition collapses to 1=0 instead of erroring.
-	sqlText, args, err := buildFilter(map[string]interface{}{"never_stored": "x"}, "chunk", testColumns())
+	sqlText, args, err := vastbaseFilter.buildFilter(map[string]interface{}{"never_stored": "x"}, "chunk", testColumns())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestBuildFilterUnknownColumnMatchesNothing(t *testing.T) {
 	}
 	// A nil columns map means "unknown schema" (callers that cannot probe);
 	// every column is then allowed through.
-	sqlText, _, err = buildFilter(map[string]interface{}{"never_stored": "x"}, "chunk", nil)
+	sqlText, _, err = vastbaseFilter.buildFilter(map[string]interface{}{"never_stored": "x"}, "chunk", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestBuildFilterKeywordConditionsMatchJoinedValues(t *testing.T) {
 	// Keyword columns store ###-joined lists: term conditions translate to
 	// LIKE containment on the separator-padded column (dropping them would
 	// collapse a write filter to its dataset scope).
-	sqlText, args, err := buildFilter(map[string]interface{}{
+	sqlText, args, err := vastbaseFilter.buildFilter(map[string]interface{}{
 		"source_id":     "doc-1",
 		"important_kwd": "alpha",
 		"docnm_kwd":     "title",
@@ -120,7 +120,7 @@ func TestBuildFilterKeywordConditionsMatchJoinedValues(t *testing.T) {
 // TestBuildFilterKeywordTermsListORsAndEscapes checks that a keyword terms
 // list becomes an OR of LIKE predicates with escaped wildcards.
 func TestBuildFilterKeywordTermsListORsAndEscapes(t *testing.T) {
-	sqlText, args, err := buildFilter(map[string]interface{}{
+	sqlText, args, err := vastbaseFilter.buildFilter(map[string]interface{}{
 		"tag_kwd": []interface{}{"red", "blue%ish", "gr_en"},
 	}, "chunk", testColumns())
 	if err != nil {
@@ -136,7 +136,7 @@ func TestBuildFilterKeywordTermsListORsAndEscapes(t *testing.T) {
 	}
 	// A terms list whose every element is empty matches no row: the decode
 	// side never yields an empty element.
-	sqlText, args, err = buildFilter(map[string]interface{}{"tag_kwd": []interface{}{"", ""}}, "chunk", testColumns())
+	sqlText, args, err = vastbaseFilter.buildFilter(map[string]interface{}{"tag_kwd": []interface{}{"", ""}}, "chunk", testColumns())
 	if err != nil || sqlText != "1=0" || len(args) != 0 {
 		t.Fatalf("empty-element filter = %q args = %#v err %v", sqlText, args, err)
 	}
@@ -145,7 +145,7 @@ func TestBuildFilterKeywordTermsListORsAndEscapes(t *testing.T) {
 // TestBuildFilterUnknownKeywordColumnMatchesNothing checks that keyword
 // terms against a never-stored column match no rows.
 func TestBuildFilterUnknownKeywordColumnMatchesNothing(t *testing.T) {
-	sqlText, args, err := buildFilter(map[string]interface{}{"ghost_kwd": "x"}, "chunk", testColumns())
+	sqlText, args, err := vastbaseFilter.buildFilter(map[string]interface{}{"ghost_kwd": "x"}, "chunk", testColumns())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,16 +158,16 @@ func TestBuildFilterUnknownKeywordColumnMatchesNothing(t *testing.T) {
 // never-stored columns.
 func TestBuildFilterExistsParity(t *testing.T) {
 	columns := testColumns()
-	sqlText, _, err := buildFilter(map[string]interface{}{
+	sqlText, _, err := vastbaseFilter.buildFilter(map[string]interface{}{
 		"exists": "title_tks",
 	}, "chunk", columns)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sqlText != `("title_tks" IS NOT NULL AND "title_tks" <> '')` {
+	if sqlText != `length("title_tks") > 0` {
 		t.Fatalf("text exists = %q", sqlText)
 	}
-	sqlText, _, err = buildFilter(map[string]interface{}{
+	sqlText, _, err = vastbaseFilter.buildFilter(map[string]interface{}{
 		"exists": "pagerank_fea",
 	}, "chunk", columns)
 	if err != nil {
@@ -177,7 +177,7 @@ func TestBuildFilterExistsParity(t *testing.T) {
 		t.Fatalf("scalar exists = %q", sqlText)
 	}
 	// exists on a column the table lacks matches nothing.
-	sqlText, _, _ = buildFilter(map[string]interface{}{"exists": "ghost_field"}, "chunk", columns)
+	sqlText, _, _ = vastbaseFilter.buildFilter(map[string]interface{}{"exists": "ghost_field"}, "chunk", columns)
 	if sqlText != "1=0" {
 		t.Fatalf("unknown exists = %q", sqlText)
 	}
@@ -187,7 +187,7 @@ func TestBuildFilterExistsParity(t *testing.T) {
 // exists predicate.
 func TestBuildFilterMustNotExistsMirror(t *testing.T) {
 	columns := testColumns()
-	sqlText, _, err := buildFilter(map[string]interface{}{
+	sqlText, _, err := vastbaseFilter.buildFilter(map[string]interface{}{
 		"must_not": map[string]interface{}{"exists": "forget_at"},
 	}, "chunk", columns)
 	if err != nil {
@@ -202,16 +202,16 @@ func TestBuildFilterMustNotExistsMirror(t *testing.T) {
 	for _, column := range memoryColumns {
 		memory[column.name] = columnMeta{name: column.name, dataType: column.typeSQL}
 	}
-	sqlText, _, err = buildFilter(map[string]interface{}{
+	sqlText, _, err = vastbaseFilter.buildFilter(map[string]interface{}{
 		"must_not": map[string]interface{}{"exists": "forget_at"},
 	}, "memory", memory)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sqlText != `("forget_at" IS NULL OR "forget_at" = '')` {
+	if sqlText != `COALESCE(length("forget_at"), 0) = 0` {
 		t.Fatalf("text must_not = %q", sqlText)
 	}
-	sqlText, _, err = buildFilter(map[string]interface{}{
+	sqlText, _, err = vastbaseFilter.buildFilter(map[string]interface{}{
 		"must_not": map[string]interface{}{"exists": "status_int"},
 	}, "memory", memory)
 	if err != nil {
@@ -229,7 +229,7 @@ func TestBuildFilterMemoryFieldMapping(t *testing.T) {
 	for _, column := range memoryColumns {
 		memory[column.name] = columnMeta{name: column.name, dataType: column.typeSQL}
 	}
-	sqlText, args, err := buildFilter(map[string]interface{}{
+	sqlText, args, err := vastbaseFilter.buildFilter(map[string]interface{}{
 		"message_type": "raw",
 		"id":           "m1_1",
 	}, "memory", memory)
@@ -249,7 +249,7 @@ func TestBuildFilterMemoryFieldMapping(t *testing.T) {
 // TestBuildFilterIDKeyRejected checks that the reserved "id" key is refused
 // rather than treated as a column.
 func TestBuildFilterIDKeyRejected(t *testing.T) {
-	if _, _, err := buildFilter(map[string]interface{}{"_id": "x"}, "chunk", testColumns()); err == nil {
+	if _, _, err := vastbaseFilter.buildFilter(map[string]interface{}{"_id": "x"}, "chunk", testColumns()); err == nil {
 		t.Fatal("_id must be rejected in favor of id")
 	}
 }
@@ -257,11 +257,11 @@ func TestBuildFilterIDKeyRejected(t *testing.T) {
 // TestBuildFilterEmptyAndFalsy checks that empty and falsy filter values
 // match nothing instead of matching everything.
 func TestBuildFilterEmptyAndFalsy(t *testing.T) {
-	sqlText, args, err := buildFilter(map[string]interface{}{}, "chunk", testColumns())
+	sqlText, args, err := vastbaseFilter.buildFilter(map[string]interface{}{}, "chunk", testColumns())
 	if err != nil || sqlText != "1=1" || len(args) != 0 {
 		t.Fatalf("empty filter = %q %#v err %v", sqlText, args, err)
 	}
-	sqlText, _, err = buildFilter(map[string]interface{}{"doc_id": "", "removed_kwd": nil, "tag_kwd": []interface{}{}}, "chunk", testColumns())
+	sqlText, _, err = vastbaseFilter.buildFilter(map[string]interface{}{"doc_id": "", "removed_kwd": nil, "tag_kwd": []interface{}{}}, "chunk", testColumns())
 	if err != nil || sqlText != "1=1" {
 		t.Fatalf("falsy filter = %q err %v", sqlText, err)
 	}
@@ -281,7 +281,7 @@ func TestShiftPlaceholders(t *testing.T) {
 // TestBuildFilterMetadataConditions checks jsonb operators rendered for the
 // metadata post-filter conditions.
 func TestBuildFilterMetadataConditions(t *testing.T) {
-	sqlText, args, err := buildFilter(map[string]interface{}{
+	sqlText, args, err := vastbaseFilter.buildFilter(map[string]interface{}{
 		"metadata_filtering_conditions": map[string]interface{}{
 			"logical_operator": "and",
 			"conditions": []interface{}{
@@ -316,7 +316,7 @@ func TestBuildFilterMetadataConditions(t *testing.T) {
 // TestBuildFilterMetadataContainsUsesJSONBContainment checks that a metadata
 // "contains" over an object becomes jsonb containment.
 func TestBuildFilterMetadataContainsUsesJSONBContainment(t *testing.T) {
-	sqlText, args, err := buildFilter(map[string]interface{}{
+	sqlText, args, err := vastbaseFilter.buildFilter(map[string]interface{}{
 		"metadata_filtering_conditions": map[string]interface{}{
 			"logical_operator": "or",
 			"conditions": []interface{}{
@@ -338,7 +338,7 @@ func TestBuildFilterMetadataContainsUsesJSONBContainment(t *testing.T) {
 
 // TestBuildFilterMetadataEmptyChecks checks empty metadata operand handling.
 func TestBuildFilterMetadataEmptyChecks(t *testing.T) {
-	sqlText, _, err := buildFilter(map[string]interface{}{
+	sqlText, _, err := vastbaseFilter.buildFilter(map[string]interface{}{
 		"metadata_filtering_conditions": map[string]interface{}{
 			"conditions": []interface{}{
 				map[string]interface{}{"name": "note", "comparison_operator": "empty"},
@@ -348,7 +348,30 @@ func TestBuildFilterMetadataEmptyChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(sqlText, `IS NULL OR`) || !strings.Contains(sqlText, `= '{}'`) {
+	if !strings.Contains(sqlText, `), 0) = 0 OR`) || !strings.Contains(sqlText, `= '{}'`) {
 		t.Fatalf("empty filter = %q", sqlText)
+	}
+}
+
+func TestOpenGaussNestedFilterBindings(t *testing.T) {
+	e := Engine{engineType: "opengauss"}
+	condition := map[string]any{
+		"available_int": 1,
+		"or": []map[string]any{
+			{"and": []any{map[string]any{"doc_id": "d"}, map[string]any{"kb_id": "a"}}},
+			{"kb_id": "b"},
+		},
+	}
+	sql, args, err := e.buildFilter(condition, "chunk", testColumns())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"available_int" = $1 AND (((("doc_id" = $2) AND ("kb_id" = $3))) OR ("kb_id" = $4))`
+	if sql != want || !reflect.DeepEqual(args, []any{1, "d", "a", "b"}) {
+		t.Fatalf("filter = %s, args = %v", sql, args)
+	}
+	condition["or"] = []any{map[string]any{"doc_id": "d"}, true}
+	if _, _, err := e.buildFilter(condition, "chunk", testColumns()); err == nil {
+		t.Fatal("accepted malformed group")
 	}
 }

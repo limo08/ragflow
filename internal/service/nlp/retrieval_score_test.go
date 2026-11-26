@@ -74,7 +74,7 @@ func TestRerankStandardIncludesQuestionTks(t *testing.T) {
 	}
 }
 
-func TestScoreSearchResultLocalRerankOceanBaseAndVastbase(t *testing.T) {
+func TestScoreSearchResultLocalRerank(t *testing.T) {
 	oldQueryBuilder := globalQueryBuilder
 	globalQueryBuilder = NewQueryBuilder()
 	defer func() { globalQueryBuilder = oldQueryBuilder }()
@@ -118,6 +118,7 @@ func TestScoreSearchResultLocalRerankOceanBaseAndVastbase(t *testing.T) {
 		engineType string
 	}{
 		{name: "oceanbase", engineType: string(engine.EngineOceanBase)},
+		{name: "opengauss", engineType: string(engine.EngineOpenGauss)},
 		{name: "vastbase", engineType: string(engine.EngineVastbase)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

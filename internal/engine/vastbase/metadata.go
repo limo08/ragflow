@@ -52,7 +52,7 @@ func (e *Engine) CreateMetadataStore(ctx context.Context, tenantID string) error
 	if err != nil {
 		return err
 	}
-	if err := e.ensureTable(ctx, tableName, metadataColumns); err != nil {
+	if err := e.ensureTable(ctx, tableName, metadataColumns, false); err != nil {
 		return err
 	}
 	return e.ensureRegularIndex(ctx, tableName, "kb_id")
@@ -111,16 +111,14 @@ func (e *Engine) InsertMetadata(ctx context.Context, metadata []map[string]inter
 		return nil, err
 	}
 	defer tx.Rollback()
-	if len(ids) > 0 {
+	if !e.isOpenGauss() && len(ids) > 0 {
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE id IN (%s)",
 			quoteIdent(tableName), placeholderList(len(ids), 0)), stringArgs(ids)...); err != nil {
 			return nil, fmt.Errorf("vastbase: delete before metadata insert: %w", err)
 		}
 	}
-	for _, group := range groupByColumnSet(rows) {
-		if err := insertGroup(ctx, tx, tableName, group); err != nil {
-			return nil, err
-		}
+	if err := e.insertGroups(ctx, tx, tableName, "metadata", rows); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -154,6 +152,10 @@ func (e *Engine) UpdateMetadata(ctx context.Context, docID, datasetID string, me
 	}
 	encoded, err := encodeMetaFields(metaFields)
 	if err != nil {
+		return err
+	}
+	if e.isOpenGauss() {
+		_, err := e.db.ExecContext(ctx, fmt.Sprintf("INSERT INTO %s (id,kb_id,doc_id,meta_fields) VALUES ($1,$2,$1,$3) ON DUPLICATE KEY UPDATE meta_fields=VALUES(meta_fields)", quoteIdent(tableName)), docID, datasetID, encoded)
 		return err
 	}
 	tx, err := e.db.BeginTx(ctx, nil)
@@ -191,7 +193,7 @@ func (e *Engine) DeleteMetadata(ctx context.Context, condition map[string]interf
 	if err != nil {
 		return 0, err
 	}
-	whereSQL, args, err := buildFilter(condition, "metadata", columns)
+	whereSQL, args, err := e.buildFilter(condition, "metadata", columns)
 	if err != nil {
 		return 0, err
 	}
@@ -277,7 +279,7 @@ func (e *Engine) SearchMetadata(ctx context.Context, req *types.SearchMetadataRe
 		return nil, err
 	}
 	output := buildMetadataOutput(req.SelectFields, columns)
-	whereSQL, args, err := buildFilter(req.Filter, "metadata", columns)
+	whereSQL, args, err := e.buildFilter(req.Filter, "metadata", columns)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +297,7 @@ func (e *Engine) SearchMetadata(ctx context.Context, req *types.SearchMetadataRe
 		return nil, err
 	}
 	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s%s LIMIT %d OFFSET %d",
-		selectFieldsSQL(output), quoteIdent(tableName), whereSQL, orderSQL, max(req.Offset, 0), common.PositiveOr(req.Limit, 30))
+		selectFieldsSQL(output), quoteIdent(tableName), whereSQL, orderSQL, common.PositiveOr(req.Limit, 30), max(req.Offset, 0))
 	rows, err := e.queryRows(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("vastbase: search metadata %s: %w", tableName, err)

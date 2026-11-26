@@ -77,7 +77,7 @@ var knownSkillColumns = func() map[string]bool {
 // single text column: source_id and *_kwd fields, except docnm_kwd and
 // knowledge_graph_kwd which store plain text.
 func fieldKeyword(field string) bool {
-	if field == "source_id" {
+	if field == "source_id" || field == "source_doc_ids" || field == "source_chunk_ids" {
 		return true
 	}
 	return strings.HasSuffix(field, "_kwd") && field != "docnm_kwd" && field != "knowledge_graph_kwd"
@@ -127,7 +127,7 @@ func encodeColumnValue(columnName string, value interface{}) (interface{}, error
 		return encodeIntegerArray(columnName, value)
 	}
 	switch value.(type) {
-	case map[string]interface{}:
+	case map[string]interface{}, map[string]float64:
 		encoded, err := json.Marshal(value)
 		return string(encoded), err
 	}

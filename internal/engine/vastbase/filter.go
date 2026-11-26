@@ -25,6 +25,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"ragflow/internal/engine/types"
 )
 
 var placeholderRegex = regexp.MustCompile(`\$(\d+)`)
@@ -71,7 +73,7 @@ func (b *filterBuilder) join() string {
 // buildFilter translates an ES-style condition map into a parameterized WHERE
 // clause, porting the Python connector's equivalent_condition_to_str:
 //
-//   - falsy values are dropped (the Python code skipped them too),
+//   - Vastbase skips falsy values. DataVec binds zero and false and treats empty terms as no matches,
 //   - keyword columns (source_id, *_kwd except docnm_kwd/knowledge_graph_kwd)
 //     store ###-joined lists, so their term/terms conditions become LIKE
 //     containment tests on the separator-padded column. Dropping them instead
@@ -89,20 +91,61 @@ func (b *filterBuilder) join() string {
 // Unlike the Python connector, kb_id is NOT skipped: Go tables are shared per
 // baseName with kb_id/memory_id as row-level dataset discriminators, so the
 // scope condition must reach the SQL.
-func buildFilter(condition map[string]interface{}, kind string, columns map[string]columnMeta) (string, []interface{}, error) {
+func (e *Engine) buildFilter(condition map[string]interface{}, kind string, columns map[string]columnMeta) (string, []interface{}, error) {
 	if _, ok := condition["_id"]; ok {
 		return "", nil, fmt.Errorf("vastbase: _id is not a filterable column, use id")
 	}
 	filter := &filterBuilder{}
 	for _, rawKey := range slices.Sorted(maps.Keys(condition)) {
 		key := rawKey
+		if e.isOpenGauss() && key == "doc_ids" {
+			key = "doc_id"
+		}
 		if kind == "memory" {
 			key = mapMemoryField(key)
 		} else if kind == "skill" && key == "id" {
 			key = "skill_id"
 		}
 		value := condition[rawKey]
-		if isEmptyFilterValue(value) {
+		if e.isOpenGauss() {
+			// An empty terms filter matches no rows. False and zero remain values
+			// (for example status=false and available_int=0).
+			if value == nil {
+				filter.raw("1=0")
+				continue
+			}
+			rv := reflect.ValueOf(value)
+			if (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && rv.Len() == 0 {
+				filter.raw("1=0")
+				continue
+			}
+			if key == "or" || key == "and" {
+				children := types.FilterClauses(value)
+				items, ok := interfaceSlice(value)
+				if !ok || len(children) != len(items) {
+					return "", nil, fmt.Errorf("opengauss: %s requires a list of filter objects", key)
+				}
+				parts := make([]string, 0, len(children))
+				for _, child := range children {
+					clause, args, err := e.buildFilter(child, kind, columns)
+					if err != nil {
+						return "", nil, err
+					}
+					parts = append(parts, "("+shiftPlaceholders(clause, len(filter.args))+")")
+					filter.args = append(filter.args, args...)
+				}
+				filter.raw("(" + strings.Join(parts, " "+strings.ToUpper(key)+" ") + ")")
+				continue
+			}
+			if kind == "memory" && key == "status_int" {
+				if active, ok := value.(bool); ok {
+					value = 0
+					if active {
+						value = 1
+					}
+				}
+			}
+		} else if isEmptyFilterValue(value) {
 			continue
 		}
 		if fieldKeyword(key) && kind != "memory" {
@@ -139,7 +182,7 @@ func buildFilter(condition map[string]interface{}, kind string, columns map[stri
 			}
 			quoted := quoteIdent(column)
 			if isTextColumn(meta.dataType) {
-				filter.raw("(" + quoted + " IS NULL OR " + quoted + " = '')")
+				filter.raw("COALESCE(length(" + quoted + "), 0) = 0")
 			} else {
 				filter.raw(quoted + " IS NULL")
 			}
@@ -181,7 +224,7 @@ func (b *filterBuilder) appendExists(column string, columns map[string]columnMet
 	}
 	quoted := quoteIdent(column)
 	if isTextColumn(meta.dataType) {
-		b.raw("(" + quoted + " IS NOT NULL AND " + quoted + " <> '')")
+		b.raw("length(" + quoted + ") > 0")
 		return
 	}
 	b.raw(quoted + " IS NOT NULL")
@@ -315,9 +358,9 @@ func (b *filterBuilder) appendMetadataFilteringConditions(raw interface{}) error
 			parts = append(parts, b.metadataText(path)+" LIKE "+b.placeholder("%"+stringValue(value)))
 		case "empty", "not empty":
 			text := b.metadataText(path)
-			empty := "(" + text + " IS NULL OR " + text + " = '' OR " + text + " = '[]' OR " + text + " = '{}')"
+			empty := "(COALESCE(length(" + text + "), 0) = 0 OR " + text + " = '[]' OR " + text + " = '{}')"
 			if operator == "not empty" {
-				empty = "(" + text + " IS NOT NULL AND " + text + " != '' AND " + text + " != '[]' AND " + text + " != '{}')"
+				empty = "(length(" + text + ") > 0 AND " + text + " != '[]' AND " + text + " != '{}')"
 			}
 			parts = append(parts, empty)
 		}

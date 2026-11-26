@@ -36,6 +36,7 @@ const (
 	EngineOceanBase     EngineType = "oceanbase"
 	EngineSeekDB        EngineType = "seekdb"
 	EngineSereneDB      EngineType = "serenedb"
+	EngineOpenGauss     EngineType = "opengauss"
 	EngineVastbase      EngineType = "vastbase"
 )
 
@@ -116,14 +117,9 @@ func IsOceanBaseFamily(engineName string) bool {
 	return engineName == string(EngineOceanBase) || engineName == string(EngineSeekDB)
 }
 
-// IsVastbase reports whether a configured engine is the Vastbase G100
-// implementation. Vastbase is PostgreSQL-wire based and shares several
-// service-layer behaviors with the OceanBase family (local rerank, chunk
-// vectors in select fields, shared-table memory lifecycle) but is a separate
-// SQL implementation, so it keeps its own predicate instead of joining
-// IsOceanBaseFamily.
-func IsVastbase(engineName string) bool {
-	return engineName == string(EngineVastbase)
+// IsGaussEngine identifies the engines that share the Gauss storage implementation.
+func IsGaussEngine(engineName string) bool {
+	return engineName == string(EngineVastbase) || engineName == string(EngineOpenGauss)
 }
 
 type MessageQueue interface {

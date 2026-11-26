@@ -181,7 +181,7 @@ func (s *SkillIndexerService) indexSkill(ctx context.Context, tenantID, spaceID 
 		}
 	}
 
-	indexName := SkillIndexName(tenantID, spaceID)
+	indexName := skillIndexName(docEngine, tenantID, spaceID)
 
 	// For Infinity: ensure table exists with correct dimension BEFORE inserting
 	if docEngine.GetType() == "infinity" {
@@ -270,7 +270,7 @@ func (s *SkillIndexerService) batchIndexSkills(ctx context.Context, tenantID, sp
 	}
 
 	// Ensure index exists with correct dimension
-	indexName := SkillIndexName(tenantID, spaceID)
+	indexName := skillIndexName(docEngine, tenantID, spaceID)
 	if docEngine.GetType() == "infinity" {
 		// For Infinity: must ensure table exists with correct dimension BEFORE inserting
 		common.Info(fmt.Sprintf("Checking if index exists: %s", indexName))
@@ -387,7 +387,7 @@ func (s *SkillIndexerService) DeleteSkillIndex(ctx context.Context, spaceID, ski
 		return err
 	}
 	spaceID = normalizeSpaceID(spaceID)
-	indexName := SkillIndexName(tenantID, spaceID)
+	indexName := skillIndexName(docEngine, tenantID, spaceID)
 	// ES document ID cannot contain '/' - replace with '_'
 	docID := strings.ReplaceAll(skillID, "/", "_")
 	if err := docEngine.DeleteDocument(ctx, indexName, docID); err != nil {
@@ -404,7 +404,7 @@ func (s *SkillIndexerService) DeleteSkillIndex(ctx context.Context, spaceID, ski
 
 func (s *SkillIndexerService) deleteSkillByName(ctx context.Context, tenantID, spaceID, skillName string, docEngine engine.DocEngine) error {
 	spaceID = normalizeSpaceID(spaceID)
-	indexName := SkillIndexName(tenantID, spaceID)
+	indexName := skillIndexName(docEngine, tenantID, spaceID)
 
 	docID := strings.ReplaceAll(skillName, "/", "_")
 	if err := docEngine.DeleteDocument(ctx, indexName, docID); err != nil {
@@ -871,7 +871,7 @@ func (s *SkillIndexerService) InitializeIndex(ctx context.Context, spaceID strin
 
 func (s *SkillIndexerService) initializeIndex(ctx context.Context, tenantID, spaceID string, docEngine engine.DocEngine, embdID string) error {
 	// Check if index exists
-	indexName := SkillIndexName(tenantID, spaceID)
+	indexName := skillIndexName(docEngine, tenantID, spaceID)
 
 	common.Info("Checking skill index existence", zap.String("indexName", indexName), zap.String("tenantID", tenantID), zap.String("spaceID", spaceID))
 
@@ -910,7 +910,7 @@ func (s *SkillIndexerService) createIndex(ctx context.Context, tenantID, spaceID
 // dimension. It is extracted from ReindexAll so the drop/create sequence is
 // testable without the surrounding service wiring.
 func recreateSkillIndex(ctx context.Context, s *SkillIndexerService, tenantID, spaceID, embdID string, docEngine engine.DocEngine, dimension int) error {
-	indexName := SkillIndexName(tenantID, spaceID)
+	indexName := skillIndexName(docEngine, tenantID, spaceID)
 	exists, _ := docEngine.ChunkStoreExists(ctx, indexName, "skill")
 	if exists {
 		common.Info(fmt.Sprintf("ReindexAll: deleting existing index %s", indexName))
@@ -928,7 +928,7 @@ func recreateSkillIndex(ctx context.Context, s *SkillIndexerService, tenantID, s
 // Callers establish absence before reaching this path, so it never re-probes
 // the engine or drops an index here.
 func (s *SkillIndexerService) createIndexWithDimension(ctx context.Context, tenantID, spaceID string, docEngine engine.DocEngine, embdID string, dimension int) error {
-	indexName := SkillIndexName(tenantID, spaceID)
+	indexName := skillIndexName(docEngine, tenantID, spaceID)
 
 	common.Info(fmt.Sprintf("Creating skill index with dimension %d", dimension),
 		zap.String("indexName", indexName),

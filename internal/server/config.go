@@ -236,6 +236,9 @@ func GetAllConfigs() ([]map[string]interface{}, error) {
 	case "seekdb":
 		seekDBConfig := globalConfig.GetSeekDBConfig()
 		allConfigs = append(allConfigs, seekDBConfig.ExportConfigs())
+	case "opengauss":
+		cfg := globalConfig.GetOpenGaussConfig()
+		allConfigs = append(allConfigs, map[string]interface{}{"host": cfg.Host, "port": cfg.Port, "database": cfg.Database, "schema": cfg.Schema, "user": cfg.User, "ssl_mode": cfg.SSLMode})
 	case "vastbase":
 		vastbaseConfig := globalConfig.GetVastbaseConfig()
 		allConfigs = append(allConfigs, vastbaseConfig.ExportConfigs())

@@ -14,10 +14,7 @@
 //  limitations under the License.
 //
 
-// Package vastbase implements the Vastbase G100 document engine over its
-// PostgreSQL-compatible wire protocol (database/sql + lib/pq). Chunks live in
-// shared per-baseName tables with kb_id/memory_id as row-level discriminators;
-// vector columns use the floatvector type with graph_index (HNSW) indexes.
+// Package vastbase implements the shared SQL document store for Vastbase G100 and openGauss DataVec.
 package vastbase
 
 import (
@@ -96,10 +93,9 @@ func isLocalDBHost(host string) bool {
 	return strings.HasPrefix(host, "/")
 }
 
-// Engine is the Vastbase G100 document engine backed by database/sql.
+// Engine stores documents in Vastbase or openGauss using database/sql.
 type Engine struct {
 	db              *sql.DB
-	dbName          string
 	engineType      string
 	dbCompatibility string
 	dsnSafe         string
@@ -109,23 +105,24 @@ type Engine struct {
 // initial connection for up to two minutes (the Python connector contract for
 // waiting on a freshly started container).
 func NewEngine(cfg config.VastbaseConfig) (*Engine, error) {
-	dsn := buildDSN(cfg)
+	return connectEngine("vastbase", "postgres", buildDSN(cfg), cfg.DBCompatibility, "VB")
+}
 
-	db, err := sql.Open("postgres", dsn)
+func connectEngine(name, driver, dsn, compatibility, envPrefix string) (*Engine, error) {
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
-		return nil, fmt.Errorf("vastbase: open: %w", err)
+		return nil, fmt.Errorf("%s: open: %w", name, err)
 	}
-	poolSize := envInt("VB_POOL_SIZE", defaultPoolSize)
-	maxOverflow := envInt("VB_MAX_OVERFLOW", defaultMaxOverflow)
+	poolSize := envInt(envPrefix+"_POOL_SIZE", defaultPoolSize)
+	maxOverflow := envInt(envPrefix+"_MAX_OVERFLOW", defaultMaxOverflow)
 	db.SetMaxOpenConns(poolSize + maxOverflow)
 	db.SetMaxIdleConns(poolSize)
 	db.SetConnMaxLifetime(connMaxLifetime)
 
 	e := &Engine{
 		db:              db,
-		dbName:          cfg.DBName,
-		engineType:      "vastbase",
-		dbCompatibility: cfg.DBCompatibility,
+		engineType:      name,
+		dbCompatibility: compatibility,
 		dsnSafe:         redactDSN(dsn),
 	}
 
@@ -142,7 +139,7 @@ func NewEngine(cfg config.VastbaseConfig) (*Engine, error) {
 		if lastErr == nil {
 			break
 		}
-		common.Warn("Vastbase is not healthy yet, retrying",
+		common.Warn("Document engine is not healthy yet, retrying", zap.String("engine", name),
 			zap.Int("attempt", attempt+1),
 			zap.Int("max_attempts", connectionAttempts),
 			zap.String("dsn", e.dsnSafe),
@@ -156,7 +153,7 @@ func NewEngine(cfg config.VastbaseConfig) (*Engine, error) {
 	}
 	if lastErr != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("vastbase: connect %s: %w", e.dsnSafe, lastErr)
+		return nil, fmt.Errorf("%s: connect %s: %w", name, e.dsnSafe, lastErr)
 	}
 
 	initCtx, cancelInit := context.WithTimeout(context.Background(), initializeTimeout)
@@ -165,7 +162,7 @@ func NewEngine(cfg config.VastbaseConfig) (*Engine, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	common.Info("Vastbase engine initialized",
+	common.Info("Document engine initialized", zap.String("engine", name),
 		zap.String("dsn", e.dsnSafe),
 		zap.String("dbcompatibility", e.dbCompatibility))
 	return e, nil
@@ -176,7 +173,6 @@ func NewEngine(cfg config.VastbaseConfig) (*Engine, error) {
 func newEngineWithDB(cfg config.VastbaseConfig, db *sql.DB) *Engine {
 	return &Engine{
 		db:              db,
-		dbName:          cfg.DBName,
 		engineType:      "vastbase",
 		dbCompatibility: cfg.DBCompatibility,
 		dsnSafe:         "redacted",
@@ -212,6 +208,10 @@ func buildDSN(cfg config.VastbaseConfig) string {
 	if cfg.SSLMode != "" {
 		sslMode = cfg.SSLMode
 	}
+	return connectionString(host, port, user, password, dbName, sslMode)
+}
+
+func connectionString(host string, port int, user, password, dbName, sslMode string) string {
 	if sslMode == "" {
 		if isLocalDBHost(host) {
 			sslMode = "disable"
@@ -247,6 +247,9 @@ func buildDSN(cfg config.VastbaseConfig) string {
 // versa) fails at query time, so a confirmed mismatch must stop startup
 // before any document operation runs.
 func (e *Engine) initialize(ctx context.Context) error {
+	if e.isOpenGauss() {
+		return e.checkDataVec(ctx)
+	}
 	var version string
 	if err := e.db.QueryRowContext(ctx, "SELECT vb_version()").Scan(&version); err != nil {
 		return fmt.Errorf("vastbase: get version: %w", err)

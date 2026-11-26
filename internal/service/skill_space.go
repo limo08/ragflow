@@ -540,7 +540,7 @@ func (s *SkillSpaceService) asyncDeleteSpace(ctx context.Context, spaceID, folde
 
 	// Step 1: Delete the search index
 	if docEngine != nil {
-		indexName := SkillIndexName(tenantID, spaceID)
+		indexName := skillIndexName(docEngine, tenantID, spaceID)
 		common.Info("Async deleting space index", zap.String("index", indexName), zap.String("spaceID", spaceID))
 		deleteCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		if err := docEngine.DropChunkStore(deleteCtx, indexName, "skill"); err != nil {

@@ -22,6 +22,7 @@ import (
 	"context"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -69,11 +70,179 @@ func TestVastbaseStorageRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer engine.Close()
+	testStorageRoundTrip(t, engine)
+}
 
+func TestOpenGaussStorageRoundTrip(t *testing.T) {
+	host := os.Getenv("RAGFLOW_TEST_OPENGAUSS_HOST")
+	if host == "" {
+		t.Skip("RAGFLOW_TEST_OPENGAUSS_HOST is not set")
+	}
+	port, err := strconv.Atoi(vbITEnvOr("RAGFLOW_TEST_OPENGAUSS_PORT", "5432"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := NewOpenGaussEngine(config.OpenGaussConfig{
+		Host: host, Port: port, User: os.Getenv("RAGFLOW_TEST_OPENGAUSS_USER"),
+		Password: os.Getenv("RAGFLOW_TEST_OPENGAUSS_PASSWORD"),
+		Database: vbITEnvOr("RAGFLOW_TEST_OPENGAUSS_DATABASE", "postgres"),
+		Schema:   vbITEnvOr("RAGFLOW_TEST_OPENGAUSS_SCHEMA", "public"),
+		SSLMode:  vbITEnvOr("RAGFLOW_TEST_OPENGAUSS_SSL_MODE", "disable"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	testStorageRoundTrip(t, engine)
+	t.Run("dataset isolation and paging", func(t *testing.T) {
+		ctx := t.Context()
+		table := "og_scope_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		defer engine.DropChunkStore(ctx, table, "")
+		rows, err := engine.RunSQL(ctx, "SELECT current_schema() AS schema", "")
+		if err != nil || len(rows) != 1 || rows[0]["schema"] != vbITEnvOr("RAGFLOW_TEST_OPENGAUSS_SCHEMA", "public") {
+			t.Fatalf("schema: %v %v", rows, err)
+		}
+		for _, kb := range []string{"a", "b"} {
+			rows := []map[string]interface{}{
+				{"id": "same", "doc_id": "doc", "content_ltks": "common token", "q_2_vec": []float64{1, 0}, "source_id": []string{"source"}},
+				{"id": "second", "doc_id": "doc", "content_ltks": "common token", "q_2_vec": []float64{0, 1}},
+			}
+			if _, err := engine.InsertChunks(ctx, rows, table, kb, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := engine.InsertChunks(ctx, []map[string]interface{}{{"id": "same", "doc_id": "doc", "content_ltks": "changed", "q_3_vec": []float64{1, 0, 0}}}, table, "a", ""); err != nil {
+			t.Fatal(err)
+		}
+		old, err := engine.GetChunk(ctx, table, "same", []string{"b"})
+		if err != nil || old == nil || old.(map[string]interface{})["content_ltks"] != "common token" {
+			t.Fatalf("sibling chunk: %v %v", old, err)
+		}
+		req := &types.SearchRequest{IndexNames: []string{table}, KbIDs: []string{"b"}, SelectFields: []string{"id"}, Limit: 1, Offset: 2, MatchExprs: []interface{}{&types.MatchTextExpr{MatchingText: "common"}}}
+		page, err := engine.Search(ctx, req)
+		if err != nil || page.Total != 2 || len(page.Chunks) != 0 {
+			t.Fatalf("BM25 empty page: %v %v", page, err)
+		}
+		req.Limit = 1
+		req.Offset = 1
+		dense := &types.MatchDenseExpr{VectorColumnName: "q_2_vec", EmbeddingData: []float64{1, 0}, TopN: 10}
+		for _, matches := range [][]interface{}{{dense}, {&types.MatchTextExpr{MatchingText: "common", TopN: 10}, dense, &types.FusionExpr{Method: "weighted_sum", TopN: 10}}} {
+			req.MatchExprs = matches
+			page, err := engine.Search(ctx, req)
+			if err != nil || page.Total != 2 || len(page.Chunks) != 1 {
+				t.Fatalf("ranked page: %v %v", page, err)
+			}
+		}
+		req.Offset = 0
+		req.Limit = 10
+		req.KbIDs = []string{"a"}
+		req.MatchExprs = []interface{}{&types.MatchDenseExpr{VectorColumnName: "q_2_vec", EmbeddingData: []float64{1, 0}, TopN: 10}}
+		hits, err := engine.Search(ctx, req)
+		if err != nil || len(hits.Chunks) != 1 || hits.Chunks[0]["id"] != "second" {
+			t.Fatalf("stale vector: %v %v", hits, err)
+		}
+		edit := map[string]interface{}{"remove": map[string]interface{}{"source_id": "source"}, "add": map[string]interface{}{"source_id": "new"}}
+		for i := 0; i < 2; i++ {
+			if err := engine.UpdateChunks(ctx, map[string]interface{}{"id": "same"}, edit, table, "b"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		row, err := engine.GetChunk(ctx, table, "same", []string{"b"})
+		if err != nil || !reflect.DeepEqual(row.(map[string]interface{})["source_id"], []string{"new"}) {
+			t.Fatalf("keyword edit: %v %v", row, err)
+		}
+		for _, field := range []string{"doc_id", "doc_ids", "id"} {
+			n, err := engine.DeleteChunks(ctx, map[string]interface{}{field: []string{}}, table, "b")
+			if err != nil || n != 0 {
+				t.Fatalf("empty %s delete: n=%d err=%v", field, n, err)
+			}
+		}
+		n, err := engine.DeleteChunks(ctx, map[string]interface{}{"exists": "source_id"}, table, "b")
+		if err != nil || n != 1 {
+			t.Fatalf("source_id exists delete: n=%d err=%v", n, err)
+		}
+	})
+	t.Run("text fields, replacement and candidate windows", func(t *testing.T) {
+		ctx := t.Context()
+		table := "og_candidates_" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		defer engine.DropChunkStore(ctx, table, "")
+		insert := func(docs ...map[string]interface{}) {
+			t.Helper()
+			if _, err := engine.InsertChunks(ctx, docs, table, "kb", ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req := &types.SearchRequest{IndexNames: []string{table}, KbIDs: []string{"kb"}, SelectFields: []string{"id", "source_chunk_ids", "tag_feas"}, Limit: 10}
+		search := func(total int64, ids ...string) {
+			t.Helper()
+			res, err := engine.Search(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := engine.GetChunkIDs(res.Chunks)
+			if res.Total != total || !slices.Equal(got, ids) {
+				t.Fatalf("total %d, IDs %v; want %d, %v", res.Total, got, total, ids)
+			}
+		}
+		title := map[string]interface{}{"id": "title", "title_tks": "quartz", "content_ltks": "other", "source_chunk_ids": []string{"src", "longsrc"}, "source_doc_ids": []string{"doc"}, "tag_feas": map[string]float64{"red": .5}}
+		body := map[string]interface{}{"id": "body", "content_ltks": "quartz"}
+		insert(title, body)
+		req.Filter = map[string]interface{}{"source_chunk_ids": "src"}
+		search(1, "title")
+		row, err := engine.GetChunk(ctx, table, "title", []string{"kb"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := row.(map[string]interface{})
+		if !reflect.DeepEqual(stored["source_chunk_ids"], []string{"src", "longsrc"}) || !reflect.DeepEqual(stored["tag_feas"], map[string]interface{}{"red": .5}) {
+			t.Fatalf("typed fields: %v", stored)
+		}
+		req.Filter = nil
+		text := &types.MatchTextExpr{Fields: []string{"title_tks^10", "content_ltks"}, MatchingText: "quartz", TopN: 1}
+		dense := &types.MatchDenseExpr{VectorColumnName: "q_2_vec", EmbeddingData: []float64{1, 0}, TopN: 10}
+		fusion := &types.FusionExpr{Method: "weighted_sum", TopN: 1}
+		// Simulate a table created with only the original content index.
+		if _, err := engine.db.ExecContext(ctx, "DROP INDEX "+quoteIdent(regularIndexName(table, "title_tks_bm25"))); err != nil {
+			t.Fatal(err)
+		}
+		req.MatchExprs = []interface{}{dense}
+		search(0)
+		req.MatchExprs = []interface{}{text, dense, fusion}
+		search(1, "title")
+		req.MatchExprs = []interface{}{text}
+		search(1, "title")
+		req.Offset = 1
+		search(1)
+		req.Offset = 0
+		body["q_2_vec"] = []float64{1, 0}
+		body["pagerank_fea"] = 2
+		insert(body)
+		req.MatchExprs = []interface{}{text, dense, fusion}
+		req.Limit = 1
+		search(1, "body")
+		req.Offset = 1
+		search(1)
+		delete(title, "source_chunk_ids")
+		delete(title, "tag_feas")
+		insert(title)
+		req.MatchExprs, req.Offset = nil, 0
+		req.Filter = map[string]interface{}{"source_chunk_ids": "src"}
+		search(0)
+		if _, err := engine.InsertChunks(ctx, []map[string]interface{}{{"id": "bad", "important_kwd": []string{"A###B"}}}, table, "kb", ""); err == nil {
+			t.Fatal("accepted ambiguous keyword on insert")
+		}
+		if err := engine.UpdateChunks(ctx, map[string]interface{}{"id": "body"}, map[string]interface{}{"important_kwd": "A###B"}, table, "kb"); err == nil {
+			t.Fatal("accepted ambiguous keyword on update")
+		}
+	})
+}
+
+func testStorageRoundTrip(t *testing.T, engine *Engine) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	if err := engine.Ping(ctx); err != nil {
-		t.Fatalf("ping vastbase (dbcompatibility %s): %v", compatibility, err)
+		t.Fatalf("ping %s: %v", engine.GetType(), err)
 	}
 
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 10)

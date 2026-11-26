@@ -67,6 +67,8 @@ func InitDocEngine(ctx context.Context) error {
 			}
 		case "serenedb":
 			globalEngine, err = serenedb.NewEngine(globalConfig.GetSereneDBConfig())
+		case "opengauss":
+			globalEngine, err = vastbase.NewOpenGaussEngine(globalConfig.GetOpenGaussConfig())
 		case "vastbase":
 			globalEngine, err = vastbase.NewEngine(globalConfig.GetVastbaseConfig())
 		default:

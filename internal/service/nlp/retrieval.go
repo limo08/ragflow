@@ -378,7 +378,7 @@ func (s *RetrievalService) Retrieval(ctx context.Context, req *RetrievalRequest)
 			continue
 		}
 		chunkID := searchResult.IDs[i]
-		chunk, exists := searchResult.Field[chunkID]
+		chunk, exists := searchResult.Field[searchResult.keys()[i]]
 		if !exists {
 			continue
 		}
@@ -476,7 +476,7 @@ func (s *RetrievalService) Retrieval(ctx context.Context, req *RetrievalRequest)
 		}
 
 		if searchResult.Highlight != nil {
-			if highlightText, ok := searchResult.Highlight[chunkID]; ok {
+			if highlightText, ok := searchResult.Highlight[searchResult.keys()[i]]; ok {
 				resultChunk["highlight"] = highlightText
 			}
 		}
@@ -495,8 +495,7 @@ func (s *RetrievalService) Retrieval(ctx context.Context, req *RetrievalRequest)
 			if i < 0 || i >= len(searchResult.IDs) {
 				continue
 			}
-			chunkID := searchResult.IDs[i]
-			chunk, exists := searchResult.Field[chunkID]
+			chunk, exists := searchResult.Field[searchResult.keys()[i]]
 			if !exists {
 				continue
 			}
@@ -567,14 +566,14 @@ func (s *RetrievalService) scoreSearchResult(ctx context.Context, req *Retrieval
 	useOceanBase := engine.IsOceanBaseFamily(s.docEngine.GetType())
 	// Vastbase fusion returns a single fused score per chunk, so the
 	// tsim/vsim decomposition below needs the local rerank — same as OB.
-	useVastbase := engine.IsVastbase(s.docEngine.GetType())
+	useGauss := engine.IsGaussEngine(s.docEngine.GetType())
 
 	if req.RerankModel != nil && searchResult.Total > 0 {
 		sim, tsim, vsim, rerankErr := RerankByModel(
 			ctx,
 			req.RerankModel,
 			searchResult.Chunks,
-			searchResult.IDs,
+			searchResult.keys(),
 			searchResult.Field,
 			req.Question,
 			tkWeight,
@@ -609,7 +608,7 @@ func (s *RetrievalService) scoreSearchResult(ctx context.Context, req *Retrieval
 		return sim, sim, sim, nil
 	}
 
-	if useOceanBase || useVastbase {
+	if useOceanBase || useGauss {
 		sim, tsim, vsim := RerankStandard(
 			searchResult.Chunks,
 			nil,
@@ -783,6 +782,7 @@ func minMatch(vectorSimilarityWeight *float64, withMatch float64) float64 {
 }
 
 type RetrievalSearchResult struct {
+	fieldKeys   []string                          // Set only when different datasets returned the same chunk ID.
 	Chunks      []map[string]interface{}          // Search results
 	Total       int64                             // Total number of matches
 	QueryVector []float64                         // Query vector (for hybrid search, used in reranking)
@@ -793,6 +793,35 @@ type RetrievalSearchResult struct {
 	Aggregation []map[string]interface{}          // Doc aggregation by field
 	Options     map[string]interface{}            // Engine-specific options (e.g., total from get_total)
 	IndexNames  []string                          // Index names for second-pass queries (e.g., KNN scores)
+}
+
+func (r *RetrievalSearchResult) keys() []string {
+	if r.fieldKeys != nil {
+		return r.fieldKeys
+	}
+	return r.IDs
+}
+
+// scopedHits gives the projection and highlight maps unique keys while retaining
+// the original IDs and raw chunks for citations and ranking.
+func scopedHits(chunks []map[string]interface{}, ids []string) ([]map[string]interface{}, []string) {
+	counts := make(map[string]int, len(ids))
+	for _, id := range ids {
+		counts[id]++
+	}
+	if len(counts) == len(ids) {
+		return chunks, nil
+	}
+	projected := slices.Clone(chunks)
+	keys := slices.Clone(ids)
+	for i, id := range ids {
+		if counts[id] > 1 {
+			keys[i] = common.FirstEngineString(chunks[i]["kb_id"]) + "\x00" + id
+			projected[i] = maps.Clone(chunks[i])
+			projected[i]["id"] = keys[i]
+		}
+	}
+	return projected, keys
 }
 
 // Search performs search based on question and EmbeddingModel:
@@ -926,7 +955,7 @@ func (s *RetrievalService) Search(ctx context.Context, req *RetrievalSearchReque
 			searchSrc := make([]string, len(searchRequest.SelectFields))
 			copy(searchSrc, searchRequest.SelectFields)
 			driverType := s.docEngine.GetType()
-			if driverType == string(engine.EngineElasticsearch) || driverType == string(engine.EngineOpenSearch) || engine.IsOceanBaseFamily(driverType) || engine.IsVastbase(driverType) {
+			if driverType == string(engine.EngineElasticsearch) || driverType == string(engine.EngineOpenSearch) || engine.IsOceanBaseFamily(driverType) || engine.IsGaussEngine(driverType) {
 				searchSrc = append(searchSrc, matchDense.VectorColumnName)
 			}
 
@@ -1054,7 +1083,12 @@ func (s *RetrievalService) Search(ctx context.Context, req *RetrievalSearchReque
 		keywordsList = append(keywordsList, k)
 	}
 
-	fieldMap := s.docEngine.GetFields(searchResult.Chunks, src)
+	projection := searchResult.Chunks
+	var fieldKeys []string
+	if s.docEngine.GetType() == string(engine.EngineOpenGauss) {
+		projection, fieldKeys = scopedHits(projection, ids)
+	}
+	fieldMap := s.docEngine.GetFields(projection, src)
 	common.Info("GetFields result", zap.Int("count", len(fieldMap)), zap.Strings("keys", func() []string {
 		keys := make([]string, 0, len(fieldMap))
 		for k := range fieldMap {
@@ -1069,7 +1103,7 @@ func (s *RetrievalService) Search(ctx context.Context, req *RetrievalSearchReque
 	// Build Highlight using GetHighlight
 	highlight := make(map[string]string)
 	if *req.Highlight {
-		highlight = s.docEngine.GetHighlight(searchResult.Chunks, keywordsList, "content_with_weight")
+		highlight = s.docEngine.GetHighlight(projection, keywordsList, "content_with_weight")
 	}
 
 	return &RetrievalSearchResult{
@@ -1079,6 +1113,7 @@ func (s *RetrievalService) Search(ctx context.Context, req *RetrievalSearchReque
 		Highlight:   highlight,
 		Field:       fieldMap,
 		IDs:         ids,
+		fieldKeys:   fieldKeys,
 		Keywords:    keywordsList,
 		Aggregation: aggregation,
 		IndexNames:  searchRequest.IndexNames,
@@ -1331,8 +1366,8 @@ func (s *RetrievalService) PruneDeletedChunks(ctx context.Context, result *Retri
 	}
 	// Collect source document IDs from the ordered candidates.
 	chunkDocIDs := make([]string, 0, len(result.IDs))
-	for _, chunkID := range result.IDs {
-		chunk := result.Field[chunkID]
+	for _, key := range result.keys() {
+		chunk := result.Field[key]
 		if len(chunk) == 0 || isDatasetCompilationChunk(chunk) {
 			continue
 		}
@@ -1368,8 +1403,10 @@ func (s *RetrievalService) PruneDeletedChunks(ctx context.Context, result *Retri
 	filteredHighlight := make(map[string]string)
 	removed := 0
 
-	for _, chunkID := range result.IDs {
-		chunk := result.Field[chunkID]
+	var filteredKeys []string
+	for i, chunkID := range result.IDs {
+		key := result.keys()[i]
+		chunk := result.Field[key]
 		if len(chunk) == 0 {
 			removed++
 			continue
@@ -1382,10 +1419,13 @@ func (s *RetrievalService) PruneDeletedChunks(ctx context.Context, result *Retri
 			}
 		}
 		filteredIDs = append(filteredIDs, chunkID)
-		filteredField[chunkID] = chunk
+		if result.fieldKeys != nil {
+			filteredKeys = append(filteredKeys, key)
+		}
+		filteredField[key] = chunk
 		if result.Highlight != nil {
-			if hl, ok := result.Highlight[chunkID]; ok {
-				filteredHighlight[chunkID] = hl
+			if hl, ok := result.Highlight[key]; ok {
+				filteredHighlight[key] = hl
 			}
 		}
 	}
@@ -1396,15 +1436,23 @@ func (s *RetrievalService) PruneDeletedChunks(ctx context.Context, result *Retri
 
 	// Preserve raw engine fields needed by KNN and local scoring.
 	chunksByID := make(map[string]map[string]interface{}, len(result.Chunks))
-	for _, chunk := range result.Chunks {
+	for i, chunk := range result.Chunks {
+		if result.fieldKeys != nil {
+			chunksByID[result.fieldKeys[i]] = chunk
+			continue
+		}
 		ids := s.docEngine.GetChunkIDs([]map[string]interface{}{chunk})
 		if len(ids) == 1 {
 			chunksByID[ids[0]] = chunk
 		}
 	}
 	filteredChunks := make([]map[string]interface{}, 0, len(filteredIDs))
-	for _, chunkID := range filteredIDs {
-		if chunk, ok := chunksByID[chunkID]; ok {
+	orderedKeys := filteredIDs
+	if filteredKeys != nil {
+		orderedKeys = filteredKeys
+	}
+	for _, key := range orderedKeys {
+		if chunk, ok := chunksByID[key]; ok {
 			filteredChunks = append(filteredChunks, chunk)
 		}
 	}
@@ -1418,6 +1466,7 @@ func (s *RetrievalService) PruneDeletedChunks(ctx context.Context, result *Retri
 		Highlight:   filteredHighlight,
 		Field:       filteredField,
 		IDs:         filteredIDs,
+		fieldKeys:   filteredKeys,
 		Keywords:    result.Keywords,
 		Aggregation: result.Aggregation,
 		Options:     result.Options,

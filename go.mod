@@ -3,6 +3,7 @@ module ragflow
 go 1.27.4
 
 require (
+	gitcode.com/opengauss/openGauss-connector-go-pq v1.0.9
 	cloud.google.com/go v0.123.0
 	cloud.google.com/go/bigquery v1.82.0
 	cloud.google.com/go/storage v1.63.0

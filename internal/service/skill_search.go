@@ -241,7 +241,7 @@ func (s *SkillSearchService) Search(ctx context.Context, req *SearchRequest, doc
 	}
 
 	// Check if index exists before searching
-	indexName := SkillIndexName(req.TenantID, req.SpaceID)
+	indexName := skillIndexName(docEngine, req.TenantID, req.SpaceID)
 	common.Debug("Searching skills", zap.String("indexName", indexName), zap.String("query", req.Query))
 
 	indexExists, err := docEngine.ChunkStoreExists(ctx, indexName, "skill")
@@ -406,18 +406,6 @@ func (s *SkillSearchService) vectorSearch(ctx context.Context, docEngine engine.
 		zap.String("embdID", config.EmbdID),
 		zap.Int("dimension", len(vector)))
 
-	// Analyze query for potential keyword filtering
-	matchExpr := &types.MatchTextExpr{
-		MatchingText: query,
-		Fields: []string{
-			"name^10",
-			"tags^5",
-			"description^3",
-			"content^1",
-		},
-		TopN: int(config.TopK),
-	}
-
 	// Build MatchDenseExpr for vector search
 	vectorColumnName := common.VectorColumnName(len(vector))
 	matchDense := &types.MatchDenseExpr{
@@ -436,7 +424,7 @@ func (s *SkillSearchService) vectorSearch(ctx context.Context, docEngine engine.
 		IndexNames: []string{indexName},
 		Offset:     0,
 		Limit:      100,
-		MatchExprs: []interface{}{matchExpr, matchDense},
+		MatchExprs: []interface{}{matchDense},
 	}
 
 	searchResult, err := docEngine.Search(ctx, searchReq)
@@ -690,7 +678,16 @@ func (s *SkillSearchService) getEmbedding(ctx context.Context, text, embdID, ten
 	return response[0].Embedding, nil
 }
 
-// Helper functions
+// openGauss limits physical identifiers to 63 bytes, including the skill prefix.
+func skillIndexName(docEngine engine.DocEngine, tenantID, spaceID string) string {
+	name := SkillIndexName(tenantID, spaceID)
+	if len(name) > 63 && docEngine.GetType() == string(engine.EngineOpenGauss) {
+		sum := sha256.Sum256([]byte(name))
+		return fmt.Sprintf("skill_%x", sum[:16])
+	}
+	return name
+}
+
 // SkillIndexName returns the index used by a tenant's skill space.
 func SkillIndexName(tenantID, spaceID string) string {
 	spaceID = normalizeSpaceID(spaceID)
