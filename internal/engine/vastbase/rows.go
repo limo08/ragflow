@@ -22,8 +22,6 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
-
-	"github.com/lib/pq"
 )
 
 // queryRows runs a query and shapes each row into a map keyed by column name.
@@ -81,11 +79,11 @@ func scanRows(rows *sql.Rows) ([]map[string]interface{}, error) {
 }
 
 // decodeLogicalRow converts a physical row into domain values: memory columns
-// are renamed to their logical fields, keyword columns are decoded into lists,
+// are renamed to their logical fields, keyword columns are split on ###,
 // position_int is regrouped into 5-tuples, integer arrays and JSON text are
 // parsed, and floatvector text becomes a float slice (lib/pq returns unknown
 // OIDs as text, so decoding rides on the q_(\d+)_vec column-name pattern).
-func (e *Engine) decodeLogicalRow(row map[string]interface{}, kind string) map[string]interface{} {
+func decodeLogicalRow(row map[string]interface{}, kind string) map[string]interface{} {
 	result := make(map[string]interface{}, len(row))
 	for rawColumn, value := range row {
 		column := rawColumn
@@ -119,17 +117,6 @@ func (e *Engine) decodeLogicalRow(row map[string]interface{}, kind string) map[s
 				value = status != "" && status != "0"
 			}
 		}
-		if text, ok := value.(string); ok && e.isOpenGauss() && kind == "chunk" && openGaussKeywordField(rawColumn) {
-			if strings.HasPrefix(text, openGaussArrayPrefix+"{") {
-				var keywords pq.StringArray
-				if err := keywords.Scan(strings.TrimPrefix(text, openGaussArrayPrefix)); err == nil {
-					result[column] = []string(keywords)
-					continue
-				}
-			}
-			result[column] = splitKeywords(text)
-			continue
-		}
 		value = decodeColumnValue(kind, rawColumn, value)
 		result[column] = value
 	}
@@ -154,7 +141,14 @@ func decodeColumnValue(kind, column string, value interface{}) interface{} {
 	// split reserved for chunk keyword lists.
 	case fieldKeyword(column) && kind != "memory":
 		if isText {
-			return splitKeywords(text)
+			parts := strings.Split(text, keywordSeparator)
+			keywords := make([]string, 0, len(parts))
+			for _, part := range parts {
+				if part != "" {
+					keywords = append(keywords, part)
+				}
+			}
+			return keywords
 		}
 	case column == "position_int":
 		if isText {
@@ -173,17 +167,6 @@ func decodeColumnValue(kind, column string, value interface{}) interface{} {
 		}
 	}
 	return value
-}
-
-func splitKeywords(text string) []string {
-	parts := strings.Split(text, keywordSeparator)
-	keywords := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if part != "" {
-			keywords = append(keywords, part)
-		}
-	}
-	return keywords
 }
 
 // regroupPositions converts the flat integer[] storage back into the original

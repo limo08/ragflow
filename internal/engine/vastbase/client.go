@@ -18,7 +18,6 @@
 // PostgreSQL-compatible wire protocol (database/sql + lib/pq). Chunks live in
 // shared per-baseName tables with kb_id/memory_id as row-level discriminators;
 // vector columns use the floatvector type with graph_index (HNSW) indexes.
-// openGauss DataVec uses its native driver, vector columns, and HNSW indexes.
 package vastbase
 
 import (
@@ -97,7 +96,7 @@ func isLocalDBHost(host string) bool {
 	return strings.HasPrefix(host, "/")
 }
 
-// Engine stores documents in Vastbase or openGauss using database/sql.
+// Engine is the Vastbase G100 document engine backed by database/sql.
 type Engine struct {
 	db              *sql.DB
 	dbName          string
@@ -110,25 +109,23 @@ type Engine struct {
 // initial connection for up to two minutes (the Python connector contract for
 // waiting on a freshly started container).
 func NewEngine(cfg config.VastbaseConfig) (*Engine, error) {
-	return connectEngine("vastbase", "postgres", buildDSN(cfg), cfg.DBName, cfg.DBCompatibility, "VB")
-}
+	dsn := buildDSN(cfg)
 
-func connectEngine(name, driver, dsn, dbName, compatibility, envPrefix string) (*Engine, error) {
-	db, err := sql.Open(driver, dsn)
+	db, err := sql.Open("postgres", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("%s: open: %w", name, err)
+		return nil, fmt.Errorf("vastbase: open: %w", err)
 	}
-	poolSize := envInt(envPrefix+"_POOL_SIZE", defaultPoolSize)
-	maxOverflow := envInt(envPrefix+"_MAX_OVERFLOW", defaultMaxOverflow)
+	poolSize := envInt("VB_POOL_SIZE", defaultPoolSize)
+	maxOverflow := envInt("VB_MAX_OVERFLOW", defaultMaxOverflow)
 	db.SetMaxOpenConns(poolSize + maxOverflow)
 	db.SetMaxIdleConns(poolSize)
 	db.SetConnMaxLifetime(connMaxLifetime)
 
 	e := &Engine{
 		db:              db,
-		dbName:          dbName,
-		engineType:      name,
-		dbCompatibility: compatibility,
+		dbName:          cfg.DBName,
+		engineType:      "vastbase",
+		dbCompatibility: cfg.DBCompatibility,
 		dsnSafe:         redactDSN(dsn),
 	}
 
@@ -145,7 +142,7 @@ func connectEngine(name, driver, dsn, dbName, compatibility, envPrefix string) (
 		if lastErr == nil {
 			break
 		}
-		common.Warn(e.displayName()+" is not healthy yet, retrying",
+		common.Warn("Vastbase is not healthy yet, retrying",
 			zap.Int("attempt", attempt+1),
 			zap.Int("max_attempts", connectionAttempts),
 			zap.String("dsn", e.dsnSafe),
@@ -159,7 +156,7 @@ func connectEngine(name, driver, dsn, dbName, compatibility, envPrefix string) (
 	}
 	if lastErr != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("%s: connect %s: %w", name, e.dsnSafe, lastErr)
+		return nil, fmt.Errorf("vastbase: connect %s: %w", e.dsnSafe, lastErr)
 	}
 
 	initCtx, cancelInit := context.WithTimeout(context.Background(), initializeTimeout)
@@ -168,7 +165,7 @@ func connectEngine(name, driver, dsn, dbName, compatibility, envPrefix string) (
 		_ = db.Close()
 		return nil, err
 	}
-	common.Info(e.displayName()+" engine initialized",
+	common.Info("Vastbase engine initialized",
 		zap.String("dsn", e.dsnSafe),
 		zap.String("dbcompatibility", e.dbCompatibility))
 	return e, nil
@@ -215,10 +212,6 @@ func buildDSN(cfg config.VastbaseConfig) string {
 	if cfg.SSLMode != "" {
 		sslMode = cfg.SSLMode
 	}
-	return connectionString(host, port, user, password, dbName, sslMode)
-}
-
-func connectionString(host string, port int, user, password, dbName, sslMode string) string {
 	if sslMode == "" {
 		if isLocalDBHost(host) {
 			sslMode = "disable"
@@ -254,9 +247,6 @@ func connectionString(host string, port int, user, password, dbName, sslMode str
 // versa) fails at query time, so a confirmed mismatch must stop startup
 // before any document operation runs.
 func (e *Engine) initialize(ctx context.Context) error {
-	if e.isOpenGauss() {
-		return e.checkDataVec(ctx)
-	}
 	var version string
 	if err := e.db.QueryRowContext(ctx, "SELECT vb_version()").Scan(&version); err != nil {
 		return fmt.Errorf("vastbase: get version: %w", err)
@@ -287,13 +277,6 @@ func (e *Engine) distanceOp() string {
 		return "<+>"
 	}
 	return "<=>"
-}
-
-func (e *Engine) displayName() string {
-	if e.isOpenGauss() {
-		return "openGauss"
-	}
-	return "Vastbase"
 }
 
 // GetType returns the engine type string.

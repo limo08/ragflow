@@ -241,7 +241,7 @@ func (s *SkillSearchService) Search(ctx context.Context, req *SearchRequest, doc
 	}
 
 	// Check if index exists before searching
-	indexName := skillIndexName(docEngine, req.TenantID, req.SpaceID)
+	indexName := SkillIndexName(req.TenantID, req.SpaceID)
 	common.Debug("Searching skills", zap.String("indexName", indexName), zap.String("query", req.Query))
 
 	indexExists, err := docEngine.ChunkStoreExists(ctx, indexName, "skill")
@@ -695,16 +695,7 @@ func (s *SkillSearchService) getEmbedding(ctx context.Context, text, embdID, ten
 	return response[0].Embedding, nil
 }
 
-// openGauss limits physical identifiers to 63 bytes, including the skill prefix.
-func skillIndexName(docEngine engine.DocEngine, tenantID, spaceID string) string {
-	name := SkillIndexName(tenantID, spaceID)
-	if len(name) > 63 && docEngine.GetType() == string(engine.EngineOpenGauss) {
-		sum := sha256.Sum256([]byte(name))
-		return fmt.Sprintf("skill_%x", sum[:16])
-	}
-	return name
-}
-
+// Helper functions
 // SkillIndexName returns the index used by a tenant's skill space.
 func SkillIndexName(tenantID, spaceID string) string {
 	spaceID = normalizeSpaceID(spaceID)

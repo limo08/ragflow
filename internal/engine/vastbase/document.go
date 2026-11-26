@@ -57,12 +57,10 @@ func (e *Engine) IndexDocument(ctx context.Context, indexName, docID string, doc
 		return err
 	}
 	defer tx.Rollback()
-	if !e.isOpenGauss() {
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE skill_id = $1", quoteIdent(indexName)), stringValue(normalized["skill_id"])); err != nil {
-			return fmt.Errorf("vastbase: delete before skill insert: %w", err)
-		}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE skill_id = $1", quoteIdent(indexName)), stringValue(normalized["skill_id"])); err != nil {
+		return fmt.Errorf("vastbase: delete before skill insert: %w", err)
 	}
-	if err := e.insertGroups(ctx, tx, indexName, "skill", []map[string]interface{}{normalized}); err != nil {
+	if err := insertGroup(ctx, tx, indexName, []map[string]interface{}{normalized}); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -127,14 +125,16 @@ func (e *Engine) BulkIndex(ctx context.Context, indexName string, docs []interfa
 		return nil, err
 	}
 	defer tx.Rollback()
-	if !e.isOpenGauss() && len(ids) > 0 {
+	if len(ids) > 0 {
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE skill_id IN (%s)",
 			quoteIdent(indexName), placeholderList(len(ids), 0)), stringArgs(ids)...); err != nil {
 			return nil, fmt.Errorf("vastbase: delete before skill bulk insert: %w", err)
 		}
 	}
-	if err := e.insertGroups(ctx, tx, indexName, "skill", normalized); err != nil {
-		return nil, err
+	for _, group := range groupByColumnSet(normalized) {
+		if err := insertGroup(ctx, tx, indexName, group); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

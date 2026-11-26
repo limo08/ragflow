@@ -25,8 +25,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"ragflow/internal/engine/types"
 )
 
 var placeholderRegex = regexp.MustCompile(`\$(\d+)`)
@@ -46,9 +44,8 @@ func shiftPlaceholders(clause string, offset int) string {
 // filterBuilder accumulates WHERE parts with a running $n counter; args order
 // is bound to placeholder order by construction.
 type filterBuilder struct {
-	openGauss bool
-	parts     []string
-	args      []interface{}
+	parts []string
+	args  []interface{}
 }
 
 // raw appends a pre-built SQL fragment to the conjunction.
@@ -74,9 +71,10 @@ func (b *filterBuilder) join() string {
 // buildFilter translates an ES-style condition map into a parameterized WHERE
 // clause, porting the Python connector's equivalent_condition_to_str:
 //
-//   - Vastbase skips falsy values. DataVec binds zero and false and treats empty terms as no matches,
+//   - falsy values are dropped (the Python code skipped them too),
 //   - keyword columns (source_id, *_kwd except docnm_kwd/knowledge_graph_kwd)
-//     match complete list elements. Dropping those conditions
+//     store ###-joined lists, so their term/terms conditions become LIKE
+//     containment tests on the separator-padded column. Dropping them instead
 //     would collapse a write filter to its dataset scope and let an update or
 //     delete hit every row of the dataset,
 //   - a column missing from the live schema matches no row (1=0), like an
@@ -91,71 +89,24 @@ func (b *filterBuilder) join() string {
 // Unlike the Python connector, kb_id is NOT skipped: Go tables are shared per
 // baseName with kb_id/memory_id as row-level dataset discriminators, so the
 // scope condition must reach the SQL.
-func (e *Engine) buildFilter(condition map[string]interface{}, kind string, columns map[string]columnMeta) (string, []interface{}, error) {
+func buildFilter(condition map[string]interface{}, kind string, columns map[string]columnMeta) (string, []interface{}, error) {
 	if _, ok := condition["_id"]; ok {
 		return "", nil, fmt.Errorf("vastbase: _id is not a filterable column, use id")
 	}
-	filter := &filterBuilder{openGauss: e.isOpenGauss()}
+	filter := &filterBuilder{}
 	for _, rawKey := range slices.Sorted(maps.Keys(condition)) {
 		key := rawKey
-		if e.isOpenGauss() && key == "doc_ids" {
-			key = "doc_id"
-		}
 		if kind == "memory" {
 			key = mapMemoryField(key)
 		} else if kind == "skill" && key == "id" {
 			key = "skill_id"
 		}
 		value := condition[rawKey]
-		if e.isOpenGauss() {
-			// An empty terms filter matches no rows. False and zero remain values
-			// (for example status=false and available_int=0).
-			if value == nil {
-				filter.raw("1=0")
-				continue
-			}
-			if key == "or" || key == "and" {
-				children := types.FilterClauses(value)
-				items, ok := interfaceSlice(value)
-				if !ok || len(children) != len(items) {
-					return "", nil, fmt.Errorf("opengauss: %s requires a list of filter objects", key)
-				}
-				if len(children) == 0 {
-					if key == "or" {
-						filter.raw("1=0")
-					}
-					continue
-				}
-				parts := make([]string, 0, len(children))
-				for _, child := range children {
-					clause, args, err := e.buildFilter(child, kind, columns)
-					if err != nil {
-						return "", nil, err
-					}
-					parts = append(parts, "("+shiftPlaceholders(clause, len(filter.args))+")")
-					filter.args = append(filter.args, args...)
-				}
-				filter.raw("(" + strings.Join(parts, " "+strings.ToUpper(key)+" ") + ")")
-				continue
-			}
-			rv := reflect.ValueOf(value)
-			if (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && rv.Len() == 0 {
-				filter.raw("1=0")
-				continue
-			}
-			if kind == "memory" && key == "status_int" {
-				if active, ok := value.(bool); ok {
-					value = 0
-					if active {
-						value = 1
-					}
-				}
-			}
-		} else if isEmptyFilterValue(value) {
+		if isEmptyFilterValue(value) {
 			continue
 		}
-		if kind != "memory" && (fieldKeyword(key) || (filter.openGauss && kind == "chunk" && openGaussKeywordField(key))) {
-			filter.appendKeywordTerms(key, value, columns, filter.openGauss && kind == "chunk")
+		if fieldKeyword(key) && kind != "memory" {
+			filter.appendKeywordTerms(key, value, columns)
 			continue
 		}
 		switch key {
@@ -188,7 +139,7 @@ func (e *Engine) buildFilter(condition map[string]interface{}, kind string, colu
 			}
 			quoted := quoteIdent(column)
 			if isTextColumn(meta.dataType) {
-				filter.raw(filter.emptyText(quoted))
+				filter.raw("(" + quoted + " IS NULL OR " + quoted + " = '')")
 			} else {
 				filter.raw(quoted + " IS NULL")
 			}
@@ -230,34 +181,23 @@ func (b *filterBuilder) appendExists(column string, columns map[string]columnMet
 	}
 	quoted := quoteIdent(column)
 	if isTextColumn(meta.dataType) {
-		b.raw(b.nonemptyText(quoted))
+		b.raw("(" + quoted + " IS NOT NULL AND " + quoted + " <> '')")
 		return
 	}
 	b.raw(quoted + " IS NOT NULL")
-}
-
-// A-mode DataVec treats an empty string literal as NULL.
-func (b *filterBuilder) emptyText(column string) string {
-	if b.openGauss {
-		return "COALESCE(length(" + column + "), 0) = 0"
-	}
-	return "(" + column + " IS NULL OR " + column + " = '')"
-}
-
-func (b *filterBuilder) nonemptyText(column string) string {
-	if b.openGauss {
-		return "length(" + column + ") > 0"
-	}
-	return "(" + column + " IS NOT NULL AND " + column + " <> '')"
 }
 
 // likeEscaper neutralizes LIKE metacharacters so a bound value matches
 // literally; backslash is the default LIKE escape character.
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
-// appendKeywordTerms matches any requested element. DataVec uses array
-// membership, and Vastbase matches separator-padded text with an escaped LIKE.
-func (b *filterBuilder) appendKeywordTerms(column string, value interface{}, columns map[string]columnMeta, openGauss bool) {
+// appendKeywordTerms translates a term/terms condition on a ###-joined keyword
+// column into LIKE containment tests: padding the column with separators makes
+// first and last list elements match and prevents substring false positives
+// ("nav_doc" must not match a stored "nav_doc_2" element). A terms list ORs
+// one test per value, matching the ES any-of semantics. The pattern is bound
+// as a parameter, so only the value's own LIKE metacharacters need escaping.
+func (b *filterBuilder) appendKeywordTerms(column string, value interface{}, columns map[string]columnMeta) {
 	if columns != nil {
 		if _, known := columns[column]; !known {
 			// ES dynamic-mapping parity: a field this table never stored exists
@@ -275,10 +215,6 @@ func (b *filterBuilder) appendKeywordTerms(column string, value interface{}, col
 	for _, item := range values {
 		text := stringValue(item)
 		if text == "" {
-			continue
-		}
-		if openGauss {
-			parts = append(parts, b.placeholder(text)+" = ANY("+openGaussKeywordArray(column)+")")
 			continue
 		}
 		pattern := "%" + keywordSeparator + likeEscaper.Replace(text) + keywordSeparator + "%"
@@ -379,9 +315,9 @@ func (b *filterBuilder) appendMetadataFilteringConditions(raw interface{}) error
 			parts = append(parts, b.metadataText(path)+" LIKE "+b.placeholder("%"+stringValue(value)))
 		case "empty", "not empty":
 			text := b.metadataText(path)
-			empty := "(" + b.emptyText(text) + " OR " + text + " = '[]' OR " + text + " = '{}')"
+			empty := "(" + text + " IS NULL OR " + text + " = '' OR " + text + " = '[]' OR " + text + " = '{}')"
 			if operator == "not empty" {
-				empty = "(" + b.nonemptyText(text) + " AND " + text + " != '[]' AND " + text + " != '{}')"
+				empty = "(" + text + " IS NOT NULL AND " + text + " != '' AND " + text + " != '[]' AND " + text + " != '{}')"
 			}
 			parts = append(parts, empty)
 		}

@@ -127,11 +127,6 @@ func IsVastbase(engineName string) bool {
 	return engineName == string(EngineVastbase)
 }
 
-// IsGaussEngine identifies the engines that share the Gauss storage implementation.
-func IsGaussEngine(engineName string) bool {
-	return IsVastbase(engineName) || engineName == string(EngineOpenGauss)
-}
-
 type MessageQueue interface {
 	Init() error
 	Type() string

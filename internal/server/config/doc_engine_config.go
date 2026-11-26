@@ -116,19 +116,6 @@ type VastbaseConfig struct {
 	SSLMode string `mapstructure:"ssl_mode"`
 }
 
-// OpenGaussConfig configures the external DataVec document database.
-type OpenGaussConfig struct {
-	Host     string
-	Port     int
-	User     string
-	Password string
-	Database string
-	Schema   string
-	SSLMode  string `mapstructure:"ssl_mode"`
-}
-
-func (c *Config) GetOpenGaussConfig() OpenGaussConfig { return c.docEngine.OpenGauss }
-
 // ParseDocEngineConfig reads every document-engine section from the
 // service configuration into the doc engine settings.
 func (c *Config) ParseDocEngineConfig(v *viper.Viper) error {
@@ -141,22 +128,6 @@ func (c *Config) ParseDocEngineConfig(v *viper.Viper) error {
 	c.parseVastbaseConfig(v)
 	c.parseOpenGaussConfig(v)
 	return nil
-}
-
-func (c *Config) parseOpenGaussConfig(v *viper.Viper) {
-	// Read the password directly so Docker never interpolates credentials into YAML.
-	v.MustBindEnv("opengauss.password", "RAGFLOW_OPENGAUSS_PASSWORD", "OPENGAUSS_PASSWORD")
-	v.SetDefault("opengauss.host", "localhost")
-	v.SetDefault("opengauss.port", 5432)
-	v.SetDefault("opengauss.user", "ragflow")
-	v.SetDefault("opengauss.database", "postgres")
-	v.SetDefault("opengauss.schema", "public")
-	c.docEngine.OpenGauss = OpenGaussConfig{
-		Host: v.GetString("opengauss.host"), Port: v.GetInt("opengauss.port"),
-		User: v.GetString("opengauss.user"), Password: v.GetString("opengauss.password"),
-		Database: v.GetString("opengauss.database"), Schema: v.GetString("opengauss.schema"),
-		SSLMode: v.GetString("opengauss.ssl_mode"),
-	}
 }
 
 func (c *Config) parseVastbaseConfig(v *viper.Viper) {

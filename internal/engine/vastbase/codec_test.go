@@ -38,7 +38,7 @@ func TestNormalizeChunkEncodesPythonStorageFormats(t *testing.T) {
 		"q_3_vec":       []interface{}{0.1, 0.2, 0.3},
 		"custom_field":  "kept as dynamic column",
 	}
-	got, err := vastbaseFilter.normalizeChunk(document)
+	got, err := normalizeChunk(document)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestNormalizeChunkEncodesPythonStorageFormats(t *testing.T) {
 // TestNormalizeChunkKeepsZeroAndFalsyValues checks that zero-valued fields
 // survive normalization instead of being dropped as absent.
 func TestNormalizeChunkKeepsZeroAndFalsyValues(t *testing.T) {
-	got, err := vastbaseFilter.normalizeChunk(map[string]interface{}{
+	got, err := normalizeChunk(map[string]interface{}{
 		"available_int": 0, "weight_flt": 0.0, "removed_kwd": "",
 	})
 	if err != nil {
@@ -164,19 +164,19 @@ func TestNormalizeSkillDerivesTokenFields(t *testing.T) {
 // TestEncodeUpdateValueRoutesByKind checks UPDATE value encoding per row
 // kind and column.
 func TestEncodeUpdateValueRoutesByKind(t *testing.T) {
-	vector, err := vastbaseFilter.encodeUpdateValue("chunk", "q_2_vec", []interface{}{0.5, -0.5})
+	vector, err := encodeUpdateValue("chunk", "q_2_vec", []interface{}{0.5, -0.5})
 	if err != nil || vector != "[0.5,-0.5]" {
 		t.Fatalf("vector update must encode text, got %#v err %v", vector, err)
 	}
-	status, err := vastbaseFilter.encodeUpdateValue("memory", "status_int", true)
+	status, err := encodeUpdateValue("memory", "status_int", true)
 	if err != nil || status != 1 {
 		t.Fatalf("memory status update must encode bool as 1, got %#v err %v", status, err)
 	}
-	joined, err := vastbaseFilter.encodeUpdateValue("chunk", "important_kwd", []interface{}{"a", "b"})
+	joined, err := encodeUpdateValue("chunk", "important_kwd", []interface{}{"a", "b"})
 	if err != nil || joined != "a###b" {
 		t.Fatalf("chunk update must keep ### joining, got %#v err %v", joined, err)
 	}
-	raw, err := vastbaseFilter.encodeUpdateValue("memory", "content_ltks", "raw text")
+	raw, err := encodeUpdateValue("memory", "content_ltks", "raw text")
 	if err != nil || raw != "raw text" {
 		t.Fatalf("memory text update must pass through, got %#v err %v", raw, err)
 	}
@@ -226,15 +226,6 @@ func TestFieldKeywordClassification(t *testing.T) {
 	} {
 		if got := fieldKeyword(field); got != want {
 			t.Fatalf("fieldKeyword(%q) = %v, want %v", field, got, want)
-		}
-	}
-}
-
-func TestVastbaseSourceIDsKeepTheirStoredRepresentation(t *testing.T) {
-	for _, field := range []string{"source_doc_ids", "source_chunk_ids"} {
-		row := vastbaseFilter.decodeLogicalRow(map[string]any{field: "a###b"}, "chunk")
-		if row[field] != "a###b" {
-			t.Fatalf("%s = %#v", field, row[field])
 		}
 	}
 }

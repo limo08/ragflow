@@ -88,10 +88,18 @@ func fieldKeyword(field string) bool {
 // text columns — the ES dynamic-mapping equivalent. Unlike the OceanBase
 // codec there is no extra folding and no whole-column padding; the table
 // DEFAULTs fill the gaps so unwritten fields keep their ES-parity ”.
-func (e *Engine) normalizeChunk(document map[string]interface{}) (map[string]interface{}, error) {
+func normalizeChunk(document map[string]interface{}) (map[string]interface{}, error) {
 	result := make(map[string]interface{}, len(document))
 	for key, value := range document {
-		encoded, err := e.encodeUpdateValue("chunk", key, value)
+		if vectorColumnPattern.MatchString(key) {
+			encoded, err := encodeVector(value)
+			if err != nil {
+				return nil, fmt.Errorf("encode %s: %w", key, err)
+			}
+			result[key] = encoded
+			continue
+		}
+		encoded, err := encodeColumnValue(key, value)
 		if err != nil {
 			return nil, fmt.Errorf("encode %s: %w", key, err)
 		}
@@ -268,7 +276,7 @@ func normalizeSkill(document map[string]interface{}, documentID string) (map[str
 // encodeUpdateValue converts one field for an UPDATE, applying the same
 // physical representations as encodeColumnValue (vectors, memory status
 // bools, JSON maps).
-func (e *Engine) encodeUpdateValue(kind, columnName string, value interface{}) (interface{}, error) {
+func encodeUpdateValue(kind, columnName string, value interface{}) (interface{}, error) {
 	if vectorColumnPattern.MatchString(columnName) {
 		return encodeVector(value)
 	}
@@ -282,15 +290,6 @@ func (e *Engine) encodeUpdateValue(kind, columnName string, value interface{}) (
 			}
 		}
 		return value, nil
-	}
-	if e.isOpenGauss() && kind == "chunk" && value != nil {
-		if openGaussKeywordField(columnName) {
-			return encodeOpenGaussKeywords(value)
-		}
-		if scores, ok := value.(map[string]float64); ok {
-			encoded, err := json.Marshal(scores)
-			return string(encoded), err
-		}
 	}
 	return encodeColumnValue(columnName, value)
 }

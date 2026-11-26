@@ -29,7 +29,7 @@ import (
 
 	"ragflow/internal/dao"
 	"ragflow/internal/engine/types"
-	"ragflow/internal/engine/vastbase"
+	"ragflow/internal/engine/opengauss"
 	"ragflow/internal/entity"
 	"ragflow/internal/server/config"
 	"ragflow/internal/service/nlp"
@@ -39,7 +39,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func openGaussTestEngine(t *testing.T) *vastbase.Engine {
+func openGaussTestEngine(t *testing.T) *opengauss.Engine {
 	t.Helper()
 	host := os.Getenv("RAGFLOW_TEST_OPENGAUSS_HOST")
 	if host == "" {
@@ -49,7 +49,7 @@ func openGaussTestEngine(t *testing.T) *vastbase.Engine {
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, err := vastbase.NewOpenGaussEngine(config.OpenGaussConfig{Host: host, Port: port,
+	engine, err := opengauss.NewEngine(config.OpenGaussConfig{Host: host, Port: port,
 		User: os.Getenv("RAGFLOW_TEST_OPENGAUSS_USER"), Password: os.Getenv("RAGFLOW_TEST_OPENGAUSS_PASSWORD"),
 		Database: cmp.Or(os.Getenv("RAGFLOW_TEST_OPENGAUSS_DATABASE"), "postgres"), Schema: cmp.Or(os.Getenv("RAGFLOW_TEST_OPENGAUSS_SCHEMA"), "public"),
 		SSLMode: cmp.Or(os.Getenv("RAGFLOW_TEST_OPENGAUSS_SSL_MODE"), "disable"),
@@ -66,14 +66,16 @@ func TestOpenGaussSkillSearch(t *testing.T) {
 	ctx := t.Context()
 	tenant := strings.Repeat("a", 32)
 	space := fmt.Sprintf("%032x", time.Now().UnixNano())
-	table := skillIndexName(engine, tenant, space)
-	if len(table) > 63 || table == skillIndexName(engine, tenant, space[:31]+"z") {
-		t.Fatalf("physical name %q", table)
-	}
+	table := SkillIndexName(tenant, space)
 	defer engine.DropChunkStore(ctx, table, "")
 	doc := map[string]interface{}{"skill_id": "s1", "name": "quartz", "tags": "mineral", "description": "sample", "content": "unrelated", "version": "1.2", "q_2_vec": []float64{1, 0}}
 	if err := engine.IndexDocument(ctx, table, "s1", doc); err != nil {
 		t.Fatal(err)
+	}
+	// Both logical names exceed the database identifier limit and share its first 63 bytes.
+	sibling := SkillIndexName(tenant, space[:len(space)-1]+"z")
+	if exists, err := engine.ChunkStoreExists(ctx, sibling, "skill"); err != nil || exists {
+		t.Fatalf("sibling skill store exists = %t, err = %v", exists, err)
 	}
 	svc := &SkillSearchService{}
 	hits, err := svc.keywordSearch(ctx, engine, table, "quartz", nil, 0, "", "")

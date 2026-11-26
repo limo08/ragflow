@@ -782,7 +782,7 @@ func TestFusionVectorWeight(t *testing.T) {
 		{&types.FusionExpr{FusionParams: map[string]interface{}{"weights": " 0.5 , 0.9 "}}, 0.9},
 	}
 	for _, test := range cases {
-		if _, got := vastbaseFilter.fusionWeights(test.fusion); got != test.want {
+		if got := fusionVectorWeight(test.fusion); got != test.want {
 			t.Fatalf("fusionVectorWeight(%#v) = %v, want %v", test.fusion, got, test.want)
 		}
 	}

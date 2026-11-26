@@ -22,7 +22,6 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -186,20 +185,15 @@ func (e *Engine) CreateChunkStore(ctx context.Context, baseName, datasetID strin
 
 	switch {
 	case strings.HasPrefix(baseName, "skill_") || datasetID == "skill":
-		if err := e.ensureTable(ctx, baseName, skillColumns, false); err != nil {
+		if err := e.ensureTable(ctx, baseName, skillColumns); err != nil {
 			return err
 		}
 		if err := e.ensureFullTextIndexes(ctx, baseName, skillFullTextFields); err != nil {
 			return err
 		}
 	case strings.HasPrefix(baseName, "memory_"):
-		if err := e.ensureTable(ctx, baseName, memoryColumns, false); err != nil {
+		if err := e.ensureTable(ctx, baseName, memoryColumns); err != nil {
 			return err
-		}
-		if e.isOpenGauss() {
-			if err := e.ensureBM25Index(ctx, baseName, "tokenized_content_ltks"); err != nil {
-				return err
-			}
 		}
 		for _, field := range memoryIndexColumns {
 			if err := e.ensureRegularIndex(ctx, baseName, field); err != nil {
@@ -207,7 +201,7 @@ func (e *Engine) CreateChunkStore(ctx context.Context, baseName, datasetID strin
 			}
 		}
 	default:
-		if err := e.ensureTable(ctx, baseName, chunkColumns, e.isOpenGauss()); err != nil {
+		if err := e.ensureTable(ctx, baseName, chunkColumns); err != nil {
 			return err
 		}
 		for _, field := range chunkIndexColumns {
@@ -224,35 +218,23 @@ func (e *Engine) CreateChunkStore(ctx context.Context, baseName, datasetID strin
 
 // ensureTable creates tableName with the given columns under the DDL lock,
 // turning an already-present table into a no-op.
-func (e *Engine) ensureTable(ctx context.Context, tableName string, columns []columnDefinition, composite bool) error {
+func (e *Engine) ensureTable(ctx context.Context, tableName string, columns []columnDefinition) error {
 	primaryKey := primaryKeyColumn(columns)
 	return e.withDDLLock(ctx, "vb_create_table_"+tableName, func() (bool, error) {
 		return e.tableExists(ctx, tableName)
 	}, func() error {
 		definitions := make([]string, 0, len(columns)+1)
 		for _, column := range columns {
-			columnType := column.typeSQL
-			if composite && openGaussKeywordField(column.name) {
-				columnType = "text"
-			}
-			definition := quoteIdent(column.name) + " " + columnType
-			if composite && (column.name == "kb_id" || column.name == "id") {
-				definition += " NOT NULL"
-			} else if column.name == primaryKey {
+			definition := quoteIdent(column.name) + " " + column.typeSQL
+			if column.name == primaryKey {
 				definition += " NOT NULL PRIMARY KEY"
 			} else if column.defaultSQL != "" {
 				definition += " DEFAULT " + column.defaultSQL
 			}
 			definitions = append(definitions, definition)
 		}
-		if composite {
-			definitions = append(definitions, "PRIMARY KEY (kb_id, id)")
-		}
 		query := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s)",
 			quoteIdent(tableName), strings.Join(definitions, ", "))
-		if e.isOpenGauss() {
-			query += " WITH (storage_type=ASTORE)"
-		}
 		_, err := e.db.ExecContext(ctx, query)
 		return err
 	})
@@ -308,18 +290,6 @@ func (e *Engine) ensureDynamicColumns(ctx context.Context, tableName string, fie
 		if static[field] || !validFieldName(field) {
 			continue
 		}
-		if e.isOpenGauss() {
-			if match := vectorDimRegex.FindStringSubmatch(field); match != nil {
-				dim, err := strconv.Atoi(match[1])
-				if err != nil || dim <= 0 {
-					return fmt.Errorf("invalid vector column %q", field)
-				}
-				if err := e.ensureVectorColumnAndIndex(ctx, tableName, dim); err != nil {
-					return err
-				}
-				continue
-			}
-		}
 		if err := e.ensureColumn(ctx, tableName, dynamicColumnDefinition(field)); err != nil {
 			return err
 		}
@@ -363,12 +333,6 @@ func (e *Engine) ensureRegularIndex(ctx context.Context, tableName, columnName s
 // expressions (failure is tolerated — vector search still works); B mode adds
 // one "fulltext" index per field, tolerating already-exists.
 func (e *Engine) ensureFullTextIndexes(ctx context.Context, tableName string, fields []string) error {
-	if e.isOpenGauss() {
-		if slices.Equal(fields, fullTextFields) {
-			fields = chunkBM25Fields
-		}
-		return e.ensureBM25Indexes(ctx, tableName, fields)
-	}
 	if e.dbCompatibility == compatB {
 		for _, field := range fields {
 			indexName := regularIndexName(tableName, field+"_fulltext")
@@ -416,13 +380,9 @@ func (e *Engine) ensureVectorColumnAndIndex(ctx context.Context, tableName strin
 		return nil
 	}
 	columnName := common.VectorColumnName(vectorSize)
-	vectorType, indexMethod, opclass, ef := "floatvector", "graph_index", "floatvector_cosine_ops", 50
-	if e.isOpenGauss() {
-		vectorType, indexMethod, opclass, ef = "vector", "hnsw", "vector_cosine_ops", 64
-	}
 	if err := e.ensureColumn(ctx, tableName, columnDefinition{
 		name:    columnName,
-		typeSQL: fmt.Sprintf("%s(%d)", vectorType, vectorSize),
+		typeSQL: fmt.Sprintf("floatvector(%d)", vectorSize),
 	}); err != nil {
 		return err
 	}
@@ -431,8 +391,8 @@ func (e *Engine) ensureVectorColumnAndIndex(ctx context.Context, tableName strin
 		return e.indexExists(ctx, tableName, indexName)
 	}, func() error {
 		_, err := e.db.ExecContext(ctx, fmt.Sprintf(
-			"CREATE INDEX IF NOT EXISTS %s ON %s USING %s (%s %s) WITH (m=16, ef_construction=%d)",
-			quoteIdent(indexName), quoteIdent(tableName), indexMethod, quoteIdent(columnName), opclass, ef))
+			"CREATE INDEX IF NOT EXISTS %s ON %s USING graph_index (%s floatvector_cosine_ops) WITH (m=16, ef_construction=50)",
+			quoteIdent(indexName), quoteIdent(tableName), quoteIdent(columnName)))
 		return err
 	})
 }
@@ -618,18 +578,6 @@ func (e *Engine) ChunkStoreExists(ctx context.Context, baseName, datasetID strin
 			return exists, err
 		}
 	}
-	if e.isOpenGauss() {
-		// The base content index makes the store searchable. Additional field
-		// indexes are installed when first requested on an existing table.
-		field := "content_ltks"
-		switch kind {
-		case "memory":
-			field = "tokenized_content_ltks"
-		case "skill":
-			field = "content_tks"
-		}
-		return e.indexExists(ctx, baseName, regularIndexName(baseName, field+"_bm25"))
-	}
 	if fullText {
 		if e.dbCompatibility == compatB {
 			// Skill tables carry full-text indexes over skillFullTextFields,
@@ -679,7 +627,7 @@ func (e *Engine) DropChunkStore(ctx context.Context, baseName, datasetID string)
 			return err
 		}
 		if affected, err := result.RowsAffected(); err == nil && affected > 0 {
-			common.Info(e.displayName()+" dropped chunk store rows",
+			common.Info("Vastbase dropped chunk store rows",
 				zap.String("table", baseName), zap.String("dataset", datasetID), zap.Int64("rows", affected))
 		}
 		return nil
