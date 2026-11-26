@@ -572,7 +572,7 @@ func TestSearchMemoryFullTextUsesTSQuery(t *testing.T) {
 	// ts_rank placeholder ($3) trails the match placeholder ($2); both run
 	// over the fine-grained tokenized_content_ltks column.
 	query := `SELECT "content_ltks", "id", ts_rank(to_tsvector('simple', COALESCE(tokenized_content_ltks, '')), to_tsquery('simple', $3)) AS _score ` +
-		`FROM "memory_t1" WHERE "memory_id" IN ($1) AND COALESCE(length("forget_at"), 0) = 0 ` +
+		`FROM "memory_t1" WHERE "memory_id" IN ($1) AND ("forget_at" IS NULL OR "forget_at" = '') ` +
 		`AND to_tsvector('simple', COALESCE(tokenized_content_ltks, '')) @@ to_tsquery('simple', $2) ` +
 		`ORDER BY _score DESC LIMIT 30 OFFSET 0`
 	mock.ExpectQuery(regexp.QuoteMeta(query)).
@@ -615,7 +615,7 @@ func TestSearchMemoryFusionCandidatesGolden(t *testing.T) {
 
 	score := `(ts_rank(to_tsvector('simple', COALESCE(tokenized_content_ltks, '')), to_tsquery('simple', $3)) * 0.7 + (1 - ("q_2_vec" <=> $4)) * 0.3)`
 	inner := `SELECT "content_ltks", "id", "q_2_vec", ` + score + ` AS _score FROM "memory_t1" ` +
-		`WHERE "memory_id" IN ($1) AND COALESCE(length("forget_at"), 0) = 0 ` +
+		`WHERE "memory_id" IN ($1) AND ("forget_at" IS NULL OR "forget_at" = '') ` +
 		`AND to_tsvector('simple', COALESCE(tokenized_content_ltks, '')) @@ to_tsquery('simple', $2) LIMIT 20`
 	query := `SELECT * FROM (` + inner + `) AS candidates WHERE (1 - ("q_2_vec" <=> $5)) >= $6 ORDER BY _score DESC LIMIT 10 OFFSET 0`
 	mock.ExpectQuery(regexp.QuoteMeta(query)).

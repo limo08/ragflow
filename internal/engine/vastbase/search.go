@@ -81,7 +81,7 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 	if req == nil || len(req.IndexNames) == 0 {
 		return nil, fmt.Errorf("index names cannot be empty")
 	}
-	types.LogSearchRequest(e.GetType(), req)
+	types.LogSearchRequest(e.displayName(), req)
 	plan := parseSearchPlan(req.MatchExprs)
 	if plan.fusion != nil {
 		textWeight, vectorWeight := e.fusionWeights(plan.fusion)
@@ -569,7 +569,14 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 	}
 	output = expandOutputIfStar(output, columns)
 	args := &sqlArgs{}
-	fulltextSQL, err := e.fullTextCTE(ctx, tableName, kind, output, filterSQL, filterArgs, plan.text, fullTextLimit(plan, limit), args)
+	textLimit := fullTextLimit(plan, limit)
+	denseLimit := common.PositiveOr(plan.dense.TopN, limit)
+	if e.isOpenGauss() {
+		window := common.PositiveOr(plan.topN(), offset+limit)
+		textLimit = common.PositiveOr(plan.text.TopN, window)
+		denseLimit = common.PositiveOr(plan.dense.TopN, window)
+	}
+	fulltextSQL, err := e.fullTextCTE(ctx, tableName, kind, output, filterSQL, filterArgs, plan.text, textLimit, args)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -582,7 +589,7 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 	if _, ok := columns[plan.dense.VectorColumnName]; !ok && e.isOpenGauss() {
 		vectorSQL = fmt.Sprintf("SELECT %s, 0::float8 AS _score FROM %s WHERE false", selectFieldsSQL(output), quoteIdent(tableName))
 	} else {
-		vectorSQL, err = e.vectorCTE(tableName, output, filterSQL, filterArgs, plan.dense, common.PositiveOr(plan.dense.TopN, limit), candidateThreshold, vector, args)
+		vectorSQL, err = e.vectorCTE(tableName, output, filterSQL, filterArgs, plan.dense, denseLimit, candidateThreshold, vector, args)
 		if err != nil {
 			return nil, 0, err
 		}

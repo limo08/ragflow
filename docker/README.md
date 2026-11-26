@@ -40,7 +40,8 @@ the RAGFlow login in an A-compatible, UTF8 openGauss database with the
 `OPENGAUSS_DATABASE`, `OPENGAUSS_SCHEMA`, `OPENGAUSS_USER` and
 `OPENGAUSS_PASSWORD`. Point `RAGFLOW_IMAGE` at the image you built.
 `OPENGAUSS_SSL_MODE` defaults to `verify-full` in Compose.
-Keep `DB_TYPE=mysql` for the application database.
+`DOC_ENGINE` selects document storage independently of the application database.
+Keep the existing `DB_TYPE` setting for that database.
 
 The engine stores chunks and memory messages in the configured schema. It
 ranks tokenized text with DataVec BM25 and uses HNSW for cosine search.

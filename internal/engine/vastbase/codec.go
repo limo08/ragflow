@@ -73,9 +73,11 @@ var knownSkillColumns = func() map[string]bool {
 	return known
 }()
 
-// fieldKeyword identifies fields that store a keyword list on chunk rows.
+// fieldKeyword reports whether a field stores its list values ###-joined in a
+// single text column: source_id and *_kwd fields, except docnm_kwd and
+// knowledge_graph_kwd which store plain text.
 func fieldKeyword(field string) bool {
-	if field == "source_id" || field == "source_doc_ids" || field == "source_chunk_ids" {
+	if field == "source_id" {
 		return true
 	}
 	return strings.HasSuffix(field, "_kwd") && field != "docnm_kwd" && field != "knowledge_graph_kwd"
@@ -117,7 +119,7 @@ func encodeColumnValue(columnName string, value interface{}) (interface{}, error
 		return encodeIntegerArray(columnName, value)
 	}
 	switch value.(type) {
-	case map[string]interface{}, map[string]float64:
+	case map[string]interface{}:
 		encoded, err := json.Marshal(value)
 		return string(encoded), err
 	}
@@ -281,8 +283,14 @@ func (e *Engine) encodeUpdateValue(kind, columnName string, value interface{}) (
 		}
 		return value, nil
 	}
-	if e.isOpenGauss() && kind == "chunk" && fieldKeyword(columnName) && value != nil {
-		return encodeOpenGaussKeywords(value)
+	if e.isOpenGauss() && kind == "chunk" && value != nil {
+		if openGaussKeywordField(columnName) {
+			return encodeOpenGaussKeywords(value)
+		}
+		if scores, ok := value.(map[string]float64); ok {
+			encoded, err := json.Marshal(scores)
+			return string(encoded), err
+		}
 	}
 	return encodeColumnValue(columnName, value)
 }

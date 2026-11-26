@@ -46,8 +46,9 @@ func shiftPlaceholders(clause string, offset int) string {
 // filterBuilder accumulates WHERE parts with a running $n counter; args order
 // is bound to placeholder order by construction.
 type filterBuilder struct {
-	parts []string
-	args  []interface{}
+	openGauss bool
+	parts     []string
+	args      []interface{}
 }
 
 // raw appends a pre-built SQL fragment to the conjunction.
@@ -94,7 +95,7 @@ func (e *Engine) buildFilter(condition map[string]interface{}, kind string, colu
 	if _, ok := condition["_id"]; ok {
 		return "", nil, fmt.Errorf("vastbase: _id is not a filterable column, use id")
 	}
-	filter := &filterBuilder{}
+	filter := &filterBuilder{openGauss: e.isOpenGauss()}
 	for _, rawKey := range slices.Sorted(maps.Keys(condition)) {
 		key := rawKey
 		if e.isOpenGauss() && key == "doc_ids" {
@@ -153,8 +154,8 @@ func (e *Engine) buildFilter(condition map[string]interface{}, kind string, colu
 		} else if isEmptyFilterValue(value) {
 			continue
 		}
-		if fieldKeyword(key) && kind != "memory" {
-			filter.appendKeywordTerms(key, value, columns, e.isOpenGauss() && kind == "chunk")
+		if kind != "memory" && (fieldKeyword(key) || (filter.openGauss && kind == "chunk" && openGaussKeywordField(key))) {
+			filter.appendKeywordTerms(key, value, columns, filter.openGauss && kind == "chunk")
 			continue
 		}
 		switch key {
@@ -187,7 +188,7 @@ func (e *Engine) buildFilter(condition map[string]interface{}, kind string, colu
 			}
 			quoted := quoteIdent(column)
 			if isTextColumn(meta.dataType) {
-				filter.raw("COALESCE(length(" + quoted + "), 0) = 0")
+				filter.raw(filter.emptyText(quoted))
 			} else {
 				filter.raw(quoted + " IS NULL")
 			}
@@ -229,10 +230,25 @@ func (b *filterBuilder) appendExists(column string, columns map[string]columnMet
 	}
 	quoted := quoteIdent(column)
 	if isTextColumn(meta.dataType) {
-		b.raw("length(" + quoted + ") > 0")
+		b.raw(b.nonemptyText(quoted))
 		return
 	}
 	b.raw(quoted + " IS NOT NULL")
+}
+
+// A-mode DataVec treats an empty string literal as NULL.
+func (b *filterBuilder) emptyText(column string) string {
+	if b.openGauss {
+		return "COALESCE(length(" + column + "), 0) = 0"
+	}
+	return "(" + column + " IS NULL OR " + column + " = '')"
+}
+
+func (b *filterBuilder) nonemptyText(column string) string {
+	if b.openGauss {
+		return "length(" + column + ") > 0"
+	}
+	return "(" + column + " IS NOT NULL AND " + column + " <> '')"
 }
 
 // likeEscaper neutralizes LIKE metacharacters so a bound value matches
@@ -363,9 +379,9 @@ func (b *filterBuilder) appendMetadataFilteringConditions(raw interface{}) error
 			parts = append(parts, b.metadataText(path)+" LIKE "+b.placeholder("%"+stringValue(value)))
 		case "empty", "not empty":
 			text := b.metadataText(path)
-			empty := "(COALESCE(length(" + text + "), 0) = 0 OR " + text + " = '[]' OR " + text + " = '{}')"
+			empty := "(" + b.emptyText(text) + " OR " + text + " = '[]' OR " + text + " = '{}')"
 			if operator == "not empty" {
-				empty = "(length(" + text + ") > 0 AND " + text + " != '[]' AND " + text + " != '{}')"
+				empty = "(" + b.nonemptyText(text) + " AND " + text + " != '[]' AND " + text + " != '{}')"
 			}
 			parts = append(parts, empty)
 		}

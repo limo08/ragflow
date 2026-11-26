@@ -3,10 +3,10 @@ module ragflow
 go 1.27.4
 
 require (
-	gitcode.com/opengauss/openGauss-connector-go-pq v1.0.9
 	cloud.google.com/go v0.123.0
 	cloud.google.com/go/bigquery v1.82.0
 	cloud.google.com/go/storage v1.63.0
+	gitcode.com/opengauss/openGauss-connector-go-pq v1.0.9
 	github.com/AkmalOt/gomsg v0.0.0-20260407083308-985c3a1a76b7
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.22.0
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.8.0

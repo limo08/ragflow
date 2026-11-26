@@ -229,3 +229,12 @@ func TestFieldKeywordClassification(t *testing.T) {
 		}
 	}
 }
+
+func TestVastbaseSourceIDsKeepTheirStoredRepresentation(t *testing.T) {
+	for _, field := range []string{"source_doc_ids", "source_chunk_ids"} {
+		row := vastbaseFilter.decodeLogicalRow(map[string]any{field: "a###b"}, "chunk")
+		if row[field] != "a###b" {
+			t.Fatalf("%s = %#v", field, row[field])
+		}
+	}
+}

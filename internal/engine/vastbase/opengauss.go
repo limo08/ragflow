@@ -39,7 +39,7 @@ func NewOpenGaussEngine(cfg config.OpenGaussConfig) (*Engine, error) {
 	}
 	dsn := connectionString(cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database, cfg.SSLMode)
 	dsn += " search_path=" + quoteDSNValue(quoteIdent(cfg.Schema))
-	return connectEngine("opengauss", "opengauss", dsn, "A", "OPENGAUSS")
+	return connectEngine("opengauss", "opengauss", dsn, cfg.Database, "A", "OPENGAUSS")
 }
 
 func (e *Engine) isOpenGauss() bool { return e.engineType == "opengauss" }
@@ -181,6 +181,10 @@ func (e *Engine) bm25Scan(ctx context.Context, table, kind string, output []stri
 // A nonempty delimiter-joined list cannot begin with three hashes followed by
 // a brace: a leading hash element followed by a separator has at least four hashes.
 const openGaussArrayPrefix = "###"
+
+func openGaussKeywordField(field string) bool {
+	return fieldKeyword(field) || field == "source_doc_ids" || field == "source_chunk_ids"
+}
 
 func encodeOpenGaussKeywords(value any) (any, error) {
 	items, list := interfaceSlice(value)

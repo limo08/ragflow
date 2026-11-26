@@ -231,7 +231,11 @@ func (e *Engine) ensureTable(ctx context.Context, tableName string, columns []co
 	}, func() error {
 		definitions := make([]string, 0, len(columns)+1)
 		for _, column := range columns {
-			definition := quoteIdent(column.name) + " " + column.typeSQL
+			columnType := column.typeSQL
+			if composite && openGaussKeywordField(column.name) {
+				columnType = "text"
+			}
+			definition := quoteIdent(column.name) + " " + columnType
 			if composite && (column.name == "kb_id" || column.name == "id") {
 				definition += " NOT NULL"
 			} else if column.name == primaryKey {
@@ -675,7 +679,7 @@ func (e *Engine) DropChunkStore(ctx context.Context, baseName, datasetID string)
 			return err
 		}
 		if affected, err := result.RowsAffected(); err == nil && affected > 0 {
-			common.Info("Dropped document engine rows", zap.String("engine", e.GetType()),
+			common.Info(e.displayName()+" dropped chunk store rows",
 				zap.String("table", baseName), zap.String("dataset", datasetID), zap.Int64("rows", affected))
 		}
 		return nil

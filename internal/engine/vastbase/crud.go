@@ -29,7 +29,11 @@ import (
 	"ragflow/internal/engine/types"
 )
 
-// InsertChunks writes a batch of chunks or memory messages atomically.
+// InsertChunks writes chunks or memory messages on Vastbase with the Python connector's
+// delete-then-insert upsert: legacy tables carry no PRIMARY KEY, so ON
+// CONFLICT is not an option. The delete and the grouped inserts share one
+// transaction, keeping a failed batch from leaving half-replaced rows.
+// openGauss replaces rows using its primary keys and ON DUPLICATE KEY UPDATE.
 func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface{}, baseName, datasetID, language string) ([]string, error) {
 	if len(chunks) == 0 {
 		return []string{}, nil
@@ -145,7 +149,9 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 	return []string{}, nil
 }
 
-// backfillVectorColumns fills absent Vastbase embeddings with zero vectors.
+// backfillVectorColumns writes the zero-vector placeholder for every
+// floatvector column the table already has but a document does not carry, the
+// Python connector's backfill contract for multi-dimension tables.
 func (e *Engine) backfillVectorColumns(ctx context.Context, tableName string, documents []map[string]interface{}) error {
 	columns, err := e.listTableColumns(ctx, tableName)
 	if err != nil || len(columns) == 0 {
@@ -157,10 +163,10 @@ func (e *Engine) backfillVectorColumns(ctx context.Context, tableName string, do
 			continue
 		}
 		dimension, _ := strconv.Atoi(match[1])
-		missing := zeroVector(dimension)
+		zero := zeroVector(dimension)
 		for _, document := range documents {
 			if _, ok := document[column]; !ok {
-				document[column] = missing
+				document[column] = zero
 			}
 		}
 	}

@@ -567,7 +567,7 @@ func (s *RetrievalService) scoreSearchResult(ctx context.Context, req *Retrieval
 	useOceanBase := engine.IsOceanBaseFamily(engineType)
 	// Vastbase fusion returns a single fused score per chunk, so the
 	// tsim/vsim decomposition below needs the local rerank — same as OB.
-	localGaussRerank := engineType == string(engine.EngineVastbase) || (engineType == string(engine.EngineOpenGauss) && !req.VectorOnly)
+	localGaussRerank := engine.IsVastbase(engineType) || (engineType == string(engine.EngineOpenGauss) && !req.VectorOnly)
 
 	if req.RerankModel != nil && searchResult.Total > 0 {
 		sim, tsim, vsim, rerankErr := RerankByModel(

@@ -14,7 +14,11 @@
 //  limitations under the License.
 //
 
-// Package vastbase implements the shared SQL document store for Vastbase G100 and openGauss DataVec.
+// Package vastbase implements the Vastbase G100 document engine over its
+// PostgreSQL-compatible wire protocol (database/sql + lib/pq). Chunks live in
+// shared per-baseName tables with kb_id/memory_id as row-level discriminators;
+// vector columns use the floatvector type with graph_index (HNSW) indexes.
+// openGauss DataVec uses its native driver, vector columns, and HNSW indexes.
 package vastbase
 
 import (
@@ -96,6 +100,7 @@ func isLocalDBHost(host string) bool {
 // Engine stores documents in Vastbase or openGauss using database/sql.
 type Engine struct {
 	db              *sql.DB
+	dbName          string
 	engineType      string
 	dbCompatibility string
 	dsnSafe         string
@@ -105,10 +110,10 @@ type Engine struct {
 // initial connection for up to two minutes (the Python connector contract for
 // waiting on a freshly started container).
 func NewEngine(cfg config.VastbaseConfig) (*Engine, error) {
-	return connectEngine("vastbase", "postgres", buildDSN(cfg), cfg.DBCompatibility, "VB")
+	return connectEngine("vastbase", "postgres", buildDSN(cfg), cfg.DBName, cfg.DBCompatibility, "VB")
 }
 
-func connectEngine(name, driver, dsn, compatibility, envPrefix string) (*Engine, error) {
+func connectEngine(name, driver, dsn, dbName, compatibility, envPrefix string) (*Engine, error) {
 	db, err := sql.Open(driver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("%s: open: %w", name, err)
@@ -121,6 +126,7 @@ func connectEngine(name, driver, dsn, compatibility, envPrefix string) (*Engine,
 
 	e := &Engine{
 		db:              db,
+		dbName:          dbName,
 		engineType:      name,
 		dbCompatibility: compatibility,
 		dsnSafe:         redactDSN(dsn),
@@ -139,7 +145,7 @@ func connectEngine(name, driver, dsn, compatibility, envPrefix string) (*Engine,
 		if lastErr == nil {
 			break
 		}
-		common.Warn("Document engine is not healthy yet, retrying", zap.String("engine", name),
+		common.Warn(e.displayName()+" is not healthy yet, retrying",
 			zap.Int("attempt", attempt+1),
 			zap.Int("max_attempts", connectionAttempts),
 			zap.String("dsn", e.dsnSafe),
@@ -162,7 +168,7 @@ func connectEngine(name, driver, dsn, compatibility, envPrefix string) (*Engine,
 		_ = db.Close()
 		return nil, err
 	}
-	common.Info("Document engine initialized", zap.String("engine", name),
+	common.Info(e.displayName()+" engine initialized",
 		zap.String("dsn", e.dsnSafe),
 		zap.String("dbcompatibility", e.dbCompatibility))
 	return e, nil
@@ -173,6 +179,7 @@ func connectEngine(name, driver, dsn, compatibility, envPrefix string) (*Engine,
 func newEngineWithDB(cfg config.VastbaseConfig, db *sql.DB) *Engine {
 	return &Engine{
 		db:              db,
+		dbName:          cfg.DBName,
 		engineType:      "vastbase",
 		dbCompatibility: cfg.DBCompatibility,
 		dsnSafe:         "redacted",
@@ -280,6 +287,13 @@ func (e *Engine) distanceOp() string {
 		return "<+>"
 	}
 	return "<=>"
+}
+
+func (e *Engine) displayName() string {
+	if e.isOpenGauss() {
+		return "openGauss"
+	}
+	return "Vastbase"
 }
 
 // GetType returns the engine type string.

@@ -24,6 +24,8 @@ import (
 
 var vastbaseFilter = Engine{engineType: "vastbase"}
 
+// testColumns builds the column metadata fixture the filter tests filter
+// against.
 func testColumns() map[string]columnMeta {
 	columns := make(map[string]columnMeta)
 	for _, column := range chunkColumns {
@@ -164,7 +166,7 @@ func TestBuildFilterExistsParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sqlText != `length("title_tks") > 0` {
+	if sqlText != `("title_tks" IS NOT NULL AND "title_tks" <> '')` {
 		t.Fatalf("text exists = %q", sqlText)
 	}
 	sqlText, _, err = vastbaseFilter.buildFilter(map[string]interface{}{
@@ -208,7 +210,7 @@ func TestBuildFilterMustNotExistsMirror(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sqlText != `COALESCE(length("forget_at"), 0) = 0` {
+	if sqlText != `("forget_at" IS NULL OR "forget_at" = '')` {
 		t.Fatalf("text must_not = %q", sqlText)
 	}
 	sqlText, _, err = vastbaseFilter.buildFilter(map[string]interface{}{
@@ -348,7 +350,7 @@ func TestBuildFilterMetadataEmptyChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(sqlText, `), 0) = 0 OR`) || !strings.Contains(sqlText, `= '{}'`) {
+	if !strings.Contains(sqlText, `IS NULL OR`) || !strings.Contains(sqlText, `= '{}'`) {
 		t.Fatalf("empty filter = %q", sqlText)
 	}
 }

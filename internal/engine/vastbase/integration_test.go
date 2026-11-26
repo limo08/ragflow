@@ -262,6 +262,15 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		search(2, "body")
 		dense.TopN = 1
 		search(1)
+
+		// Both legs agree on the first hit. The second page must still reach the next hit.
+		insert(map[string]any{"id": "first", "doc_id": "paging", "q_2_vec": []float64{1, 0}, "title_tks": "quartz"})
+		insert(map[string]any{"id": "next", "doc_id": "paging", "q_2_vec": []float64{0.5, 0.866}, "content_ltks": "quartz"})
+		req.MatchExprs, req.Filter = []any{text, dense, fusion}, map[string]any{"doc_id": "paging"}
+		text.TopN, dense.TopN, fusion.TopN = 0, 0, 0
+		search(2, "next")
+		text.TopN, dense.TopN = 1, 1
+		search(1)
 	})
 	t.Run("keyword boundaries", func(t *testing.T) {
 		ctx := t.Context()
@@ -269,6 +278,7 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 		defer engine.DropChunkStore(ctx, table, "")
 		values := map[string][]string{
 			"left": {"C#", "Go"}, "right": {"C", "#Go"}, "plain": {"C", "Go"},
+			"long":    {strings.Repeat("#", 254)},
 			"escaped": {`###`, `x,"\y}`, "百分%_号"},
 		}
 		for id, words := range values {
@@ -310,6 +320,10 @@ func TestOpenGaussStorageRoundTrip(t *testing.T) {
 			update(id, map[string]any{"remove": map[string]any{"tag_kwd": "C#"}})
 			check(id, []string{"Go"})
 		}
+		long := strings.Repeat("k", 254)
+		update("left", map[string]any{"tag_kwd": []string{long}})
+		update("left", map[string]any{"add": map[string]any{"tag_kwd": long}})
+		check("left", []string{long})
 		update("left", map[string]any{"tag_kwd": "C###Go"})
 		check("left", []string{"C###Go"})
 		update("left", map[string]any{"remove": map[string]any{"tag_kwd": "C###Go"}})

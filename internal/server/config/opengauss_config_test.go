@@ -49,6 +49,22 @@ func TestOpenGaussDocEngineConfig(t *testing.T) {
 		t.Fatal("openGauss password was altered")
 	}
 	if got.Host != "gauss.example" || got.Port != 5432 || got.Database != "postgres" || got.Schema != "ragflow" || got.User != "docstore" {
-		t.Fatalf("config: %#v", got)
+		t.Fatalf("host=%q port=%d database=%q schema=%q user=%q", got.Host, got.Port, got.Database, got.Schema, got.User)
+	}
+}
+
+func TestOpenGaussKeepsMetadataDatabase(t *testing.T) {
+	t.Setenv("DOC_ENGINE", "opengauss")
+	for _, dbType := range []string{"mysql", "oceanbase", "vastbase"} {
+		t.Run(dbType, func(t *testing.T) {
+			t.Setenv("DB_TYPE", dbType)
+			var c Config
+			if err := c.GetEnvironments(); err != nil {
+				t.Fatal(err)
+			}
+			if c.DatabaseType() != dbType || c.DocEngineType() != "opengauss" {
+				t.Fatalf("metadata=%s document=%s", c.DatabaseType(), c.DocEngineType())
+			}
+		})
 	}
 }

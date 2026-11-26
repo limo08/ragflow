@@ -424,7 +424,7 @@ func (s *SkillSearchService) vectorSearch(ctx context.Context, docEngine engine.
 		IndexNames: []string{indexName},
 		Offset:     0,
 		Limit:      100,
-		MatchExprs: []interface{}{matchDense},
+		MatchExprs: skillVectorMatchExprs(docEngine.GetType(), query, matchDense),
 	}
 
 	searchResult, err := docEngine.Search(ctx, searchReq)
@@ -449,6 +449,23 @@ func (s *SkillSearchService) vectorSearch(ctx context.Context, docEngine engine.
 	}
 
 	return results, nil
+}
+
+func skillVectorMatchExprs(engineType, query string, dense *types.MatchDenseExpr) []interface{} {
+	if engineType == string(engine.EngineOpenGauss) {
+		return []interface{}{dense}
+	}
+	matchExpr := &types.MatchTextExpr{
+		MatchingText: query,
+		Fields: []string{
+			"name^10",
+			"tags^5",
+			"description^3",
+			"content^1",
+		},
+		TopN: dense.TopN,
+	}
+	return []interface{}{matchExpr, dense}
 }
 
 // hybridSearch performs hybrid search combining BM25 and vector search

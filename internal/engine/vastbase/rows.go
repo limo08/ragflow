@@ -119,12 +119,16 @@ func (e *Engine) decodeLogicalRow(row map[string]interface{}, kind string) map[s
 				value = status != "" && status != "0"
 			}
 		}
-		if text, ok := value.(string); ok && e.isOpenGauss() && kind == "chunk" && fieldKeyword(rawColumn) && strings.HasPrefix(text, openGaussArrayPrefix+"{") {
-			var keywords pq.StringArray
-			if err := keywords.Scan(strings.TrimPrefix(text, openGaussArrayPrefix)); err == nil {
-				result[column] = []string(keywords)
-				continue
+		if text, ok := value.(string); ok && e.isOpenGauss() && kind == "chunk" && openGaussKeywordField(rawColumn) {
+			if strings.HasPrefix(text, openGaussArrayPrefix+"{") {
+				var keywords pq.StringArray
+				if err := keywords.Scan(strings.TrimPrefix(text, openGaussArrayPrefix)); err == nil {
+					result[column] = []string(keywords)
+					continue
+				}
 			}
+			result[column] = splitKeywords(text)
+			continue
 		}
 		value = decodeColumnValue(kind, rawColumn, value)
 		result[column] = value
@@ -150,14 +154,7 @@ func decodeColumnValue(kind, column string, value interface{}) interface{} {
 	// split reserved for chunk keyword lists.
 	case fieldKeyword(column) && kind != "memory":
 		if isText {
-			parts := strings.Split(text, keywordSeparator)
-			keywords := make([]string, 0, len(parts))
-			for _, part := range parts {
-				if part != "" {
-					keywords = append(keywords, part)
-				}
-			}
-			return keywords
+			return splitKeywords(text)
 		}
 	case column == "position_int":
 		if isText {
@@ -176,6 +173,17 @@ func decodeColumnValue(kind, column string, value interface{}) interface{} {
 		}
 	}
 	return value
+}
+
+func splitKeywords(text string) []string {
+	parts := strings.Split(text, keywordSeparator)
+	keywords := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			keywords = append(keywords, part)
+		}
+	}
+	return keywords
 }
 
 // regroupPositions converts the flat integer[] storage back into the original
