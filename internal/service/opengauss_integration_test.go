@@ -75,12 +75,15 @@ func TestOpenGaussAggregateReferences(t *testing.T) {
 		}
 	})
 	for _, kb := range []string{scopeAllowedKB, scopeVictimKB} {
-		if _, err := engine.InsertChunks(ctx, []map[string]any{{"id": kb, "doc_id": kb, "docnm_kwd": "notes"}}, table, kb, ""); err != nil {
+		if _, err := engine.InsertChunks(ctx, []map[string]any{{"id": kb, "doc_id": kb, "docnm_kwd": "Notes"}}, table, kb, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if _, err := engine.InsertChunks(ctx, []map[string]any{{"id": "other", "doc_id": "other", "docnm_kwd": "Other"}}, table, scopeAllowedKB, ""); err != nil {
+		t.Fatal(err)
+	}
 	kbs := []*entity.Knowledgebase{{ID: scopeAllowedKB, TenantID: tenant}}
-	report, ok := addKBFilter("SELECT docnm_kwd, count(*) AS n FROM "+table+" WHERE available_int=1 GROUP BY docnm_kwd", engine.GetType(), kbs)
+	report, ok := addKBFilter("SELECT docnm_kwd, count(*) AS n FROM "+table+" WHERE available_int=1 AND lower(docnm_kwd)='notes' GROUP BY docnm_kwd", engine.GetType(), kbs)
 	if !ok {
 		t.Fatal("authorized report was rejected")
 	}

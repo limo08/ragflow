@@ -35,6 +35,9 @@ func TestScopedReportShapes(t *testing.T) {
 		"SELECT (SELECT 1) FROM ragflow_reports",
 		"WITH items AS (SELECT id FROM ragflow_reports) SELECT id FROM items",
 		"SELECT id FROM ragflow_other",
+		"SELECT public.lower(id) FROM ragflow_reports",
+		"SELECT pg_catalog.reverse(id) FROM ragflow_reports",
+		"SELECT other_db.pg_catalog.lower(id) FROM ragflow_reports",
 	} {
 		if _, ok := ScopeChatSQL(query, tables); ok {
 			t.Errorf("accepted unsupported report shape %q", query)
@@ -42,6 +45,14 @@ func TestScopedReportShapes(t *testing.T) {
 	}
 	if _, ok := ScopeChatSQL("SELECT\n count(*) AS total FROM ragflow_reports WHERE id = 'A;B' /* one statement */", tables); !ok {
 		t.Fatal("simple aggregate rejected")
+	}
+	query := "SELECT count(*) FROM ragflow_reports WHERE lower(docnm_kwd) = 'notes'"
+	for pass := 1; pass <= 2; pass++ {
+		scoped, ok := ScopeChatSQL(query, tables)
+		if !ok || !strings.Contains(scoped, "pg_catalog.lower(") || !strings.Contains(scoped, "pg_catalog.count(") {
+			t.Fatalf("scope pass %d: %q, accepted=%t", pass, scoped, ok)
+		}
+		query = scoped
 	}
 }
 

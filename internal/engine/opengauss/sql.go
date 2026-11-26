@@ -72,10 +72,19 @@ func ScopeChatSQL(query string, datasets map[string][]string) (string, bool) {
 func reportExpression(msg protoreflect.Message) bool {
 	switch node := msg.Interface().(type) {
 	case *pg.FuncCall:
-		if len(node.Funcname) != 1 || !slices.Contains([]string{"count", "sum", "avg", "min", "max", "round", "lower", "upper", "length"}, node.Funcname[0].GetString_().GetSval()) {
+		switch len(node.Funcname) {
+		case 1:
+			node.Funcname = append([]*pg.Node{pg.MakeStrNode("pg_catalog")}, node.Funcname...)
+		case 2:
+			if node.Funcname[0].GetString_().GetSval() != "pg_catalog" {
+				return false
+			}
+		default:
 			return false
 		}
-		node.Funcname = append([]*pg.Node{pg.MakeStrNode("pg_catalog")}, node.Funcname...)
+		if !slices.Contains([]string{"count", "sum", "avg", "min", "max", "round", "lower", "upper", "length"}, node.Funcname[1].GetString_().GetSval()) {
+			return false
+		}
 	case *pg.SortBy:
 		if len(node.UseOp) != 0 {
 			return false
