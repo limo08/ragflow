@@ -31,6 +31,24 @@ ports on the RAGFlow container.
 
 > **Note:** `docker-compose-macos.yml` are not the Go deployment entry points. Use `docker-compose.yml` on a Linux x86-64 host; macOS is temporarily not supported by the Go backend.
 
+### External openGauss DataVec document engine
+
+Build the RAGFlow Go image from this checkout. Create an empty schema owned by
+the RAGFlow login in an A-compatible, UTF8 openGauss database with the
+`vector` type and the `bm25` and `hnsw` access methods. In `docker/.env` set
+`DOC_ENGINE=opengauss`, `OPENGAUSS_HOST`, `OPENGAUSS_PORT`,
+`OPENGAUSS_DATABASE`, `OPENGAUSS_SCHEMA`, `OPENGAUSS_USER` and
+`OPENGAUSS_PASSWORD`. Point `RAGFLOW_IMAGE` at the image you built.
+`OPENGAUSS_SSL_MODE` defaults to `verify-full` in Compose.
+`DOC_ENGINE` selects document storage independently of the application database.
+Keep the existing `DB_TYPE` setting for that database.
+
+The engine stores chunks and memory messages in the configured schema. It
+ranks tokenized text with DataVec BM25 and uses HNSW for cosine search.
+Chat SQL supports single-table reports scoped to authorized datasets. Queries
+with joins, subqueries or common table expressions fall back to retrieval.
+For data indexed by the older Python adapter, re-index into the new schema.
+
 ### Quick start
 
 Run the Go release deployment from the repository checkout:

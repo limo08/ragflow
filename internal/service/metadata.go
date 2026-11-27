@@ -130,6 +130,10 @@ func (s *MetadataService) SearchMetadata(ctx context.Context, kbID, tenantID str
 // SearchMetadataByKBs searches each tenant's metadata store, with size as the
 // per-tenant limit and the KB filter scoped to that tenant.
 func (s *MetadataService) SearchMetadataByKBs(ctx context.Context, kbIDs []string, size int) (*SearchMetadataResponse, error) {
+	return s.searchMetadataByKBs(ctx, kbIDs, size, false)
+}
+
+func (s *MetadataService) searchMetadataByKBs(ctx context.Context, kbIDs []string, size int, allPages bool) (*SearchMetadataResponse, error) {
 	if len(kbIDs) == 0 {
 		return &SearchMetadataResponse{MetadataRecords: []map[string]interface{}{}}, nil
 	}
@@ -148,11 +152,20 @@ func (s *MetadataService) SearchMetadataByKBs(ctx context.Context, kbIDs []strin
 				"kb_id": group.KBIDs,
 			},
 		}
-		searchResult, err := s.docEngine.SearchMetadata(ctx, searchReq)
-		if err != nil {
-			return nil, fmt.Errorf("metadata search for tenant %s failed: %w", group.TenantID, err)
+		if allPages {
+			searchReq.OrderBy = new(types.OrderByExpr).Asc("id")
 		}
-		response.MetadataRecords = append(response.MetadataRecords, searchResult.MetadataRecords...)
+		for {
+			searchResult, err := s.docEngine.SearchMetadata(ctx, searchReq)
+			if err != nil {
+				return nil, fmt.Errorf("metadata search for tenant %s failed: %w", group.TenantID, err)
+			}
+			response.MetadataRecords = append(response.MetadataRecords, searchResult.MetadataRecords...)
+			searchReq.Offset += len(searchResult.MetadataRecords)
+			if !allPages || len(searchResult.MetadataRecords) == 0 || int64(searchReq.Offset) >= searchResult.Total {
+				break
+			}
+		}
 	}
 	return response, nil
 }
@@ -224,8 +237,7 @@ func (s *MetadataService) GetFlattedMetaByKBs(ctx context.Context, kbIDs []strin
 		return make(common.MetaData), nil
 	}
 
-	// Get metadata for all docs in KBs (use large limit like Python's 10000)
-	result, err := s.SearchMetadataByKBs(ctx, kbIDs, 10000)
+	result, err := s.searchMetadataByKBs(ctx, kbIDs, 10000, engine.Type(s.docEngine) == engine.EngineOpenGauss)
 	if err != nil {
 		return nil, err
 	}

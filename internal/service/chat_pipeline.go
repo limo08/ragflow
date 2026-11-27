@@ -30,6 +30,7 @@ import (
 	"ragflow/internal/common"
 	"ragflow/internal/compliance"
 	"ragflow/internal/engine"
+	"ragflow/internal/engine/opengauss"
 	"ragflow/internal/entity"
 	modelModule "ragflow/internal/entity/models"
 	"ragflow/internal/permission"
@@ -4042,7 +4043,7 @@ func sqlScanDialectFor(engineName string) sqlScanDialect {
 	switch {
 	case engine.IsOceanBaseFamily(engineName):
 		return sqlScanDialect{backslashEscapes: true, hashLineComments: true, executableComments: true}
-	case engine.IsVastbase(engineName), engineName == string(engine.EngineSereneDB):
+	case engine.IsVastbase(engineName), engineName == string(engine.EngineOpenGauss), engineName == string(engine.EngineSereneDB):
 		return sqlScanDialect{dollarQuotes: true, nestedBlockComments: true}
 	default:
 		// Elasticsearch / OpenSearch / unknown: standard literals only.
@@ -4227,6 +4228,17 @@ func scanScalarWords(sqlText string, dialect sqlScanDialect) (words []scalarWord
 // be scoped safely (set operations, unterminated literals/comments). Callers
 // must not execute the SQL when it is false.
 func addKBFilter(sqlText, engineName string, kbs []*entity.Knowledgebase) (string, bool) {
+	if engineName == string(engine.EngineOpenGauss) {
+		datasets := make(map[string][]string)
+		for _, kb := range kbs {
+			if kb == nil || kb.TenantID == "" || !isValidUUID(kb.ID) {
+				return "", false
+			}
+			table := "ragflow_" + kb.TenantID
+			datasets[table] = append(datasets[table], kb.ID)
+		}
+		return opengauss.ScopeChatSQL(sqlText, datasets)
+	}
 	if engineName == "infinity" || len(kbs) == 0 {
 		return sqlText, true
 	}
@@ -4859,8 +4871,9 @@ func (s *ChatPipelineService) fetchAggregateChunks(
 	ctx context.Context,
 	docEngine engine.DocEngine,
 	tableName, originalSQL, expectedCol string,
-	kbIDs []string,
+	kbs []*entity.Knowledgebase,
 ) (chunks []map[string]interface{}, docAggs []map[string]interface{}) {
+	kbIDs := kbIDStrings(kbs)
 	multiKB := len(kbIDs) > 1
 
 	// Infinity's RunSQL rejects multi-KB (see infinity/sql.go:63-65).
@@ -4883,10 +4896,6 @@ func (s *ChatPipelineService) fetchAggregateChunks(
 
 	if len(kbIDs) == 0 {
 		return nil, nil
-	}
-	kbs := make([]*entity.Knowledgebase, len(kbIDs))
-	for i, kbID := range kbIDs {
-		kbs[i] = &entity.Knowledgebase{ID: kbID}
 	}
 	chunksSQL, ok = addKBFilter(chunksSQL, engineName, kbs)
 	if !ok {
@@ -5128,7 +5137,7 @@ func (s *ChatPipelineService) buildSQLReference(
 
 	// Source columns missing — try the aggregate secondary fetch.
 	if isAggregateSQL(originalSQL) {
-		chunks, docAggs := s.fetchAggregateChunks(ctx, docEngine, tableName, originalSQL, expectedCol, kbIDs)
+		chunks, docAggs := s.fetchAggregateChunks(ctx, docEngine, tableName, originalSQL, expectedCol, kbs)
 		if len(chunks) > 0 {
 			ref["chunks"] = chunksFormat(chunks)
 			ref["doc_aggs"] = docAggs
